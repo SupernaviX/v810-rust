@@ -1,3 +1,5 @@
+use rustc_abi::{CanonAbi, HasDataLayout, TyAbiInterface};
+
 use crate::callconv::{ArgAbi, ComputeCallConv, FnAbi};
 
 fn classify_ret<Ty>(ret: &mut ArgAbi<'_, Ty>) {

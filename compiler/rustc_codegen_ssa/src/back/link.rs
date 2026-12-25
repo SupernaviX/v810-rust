@@ -1,3 +1,5 @@
+// ignore-tidy-file-filelength
+
 mod raw_dylib;
 
 use std::collections::BTreeSet;
