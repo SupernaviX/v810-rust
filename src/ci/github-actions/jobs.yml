@@ -12,7 +12,7 @@ runners:
       CARGO_UNSTABLE_BUILD_DIR_NEW_LAYOUT: true
 
   - &job-linux-4c
-    os: ubuntu-24.04
+    os: ubuntu-26.04
     # Free some disk space to avoid running out of space during the build.
     free_disk: true
     <<: *base-job
