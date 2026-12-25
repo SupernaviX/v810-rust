@@ -9,8 +9,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
   curl \
   ca-certificates \
   python3 \
-  pipx \
   git \
+  gpg \
   libssl-dev \
   sudo \
   xz-utils \
@@ -24,8 +24,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
   libgmp-dev \
   libmpc3 \
   libmpc-dev \
-  && rm -rf /var/lib/apt/lists/* \
-  && pipx install cmake
+  && rm -rf /var/lib/apt/lists/*
+RUN test -f /usr/share/doc/kitware-archive-keyring/copyright || \
+  wget -O - https://apt.kitware.com/keys/kitware-archive-latest.asc 2>/dev/null | gpg --dearmor - | tee /usr/share/keyrings/kitware-archive-keyring.gpg >/dev/null
+RUN echo 'deb [signed-by=/usr/share/keyrings/kitware-archive-keyring.gpg] https://apt.kitware.com/ubuntu/ noble main' | tee /etc/apt/sources.list.d/kitware.list >/dev/null && \
+  apt update && \
+  apt install kitware-archive-keyring && \
+  apt update && \
+  apt install cmake
 
 COPY scripts/sccache.sh /scripts/
 RUN sh /scripts/sccache.sh
