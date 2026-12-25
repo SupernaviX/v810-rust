@@ -9,8 +9,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
   curl \
   ca-certificates \
   python3 \
+  pipx \
   git \
-  cmake \
   libssl-dev \
   sudo \
   xz-utils \
@@ -24,7 +24,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
   libgmp-dev \
   libmpc3 \
   libmpc-dev \
-  && rm -rf /var/lib/apt/lists/*
+  && rm -rf /var/lib/apt/lists/* \
+  && pipx install cmake
 
 COPY scripts/sccache.sh /scripts/
 RUN sh /scripts/sccache.sh
