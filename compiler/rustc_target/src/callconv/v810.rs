@@ -1,6 +1,6 @@
 use rustc_abi::{CanonAbi, HasDataLayout, TyAbiInterface};
 
-use crate::callconv::{ArgAbi, ComputeCallConv, FnAbi};
+use crate::callconv::{ArgAbi, ComputeCallConv};
 
 fn classify_ret<Ty>(ret: &mut ArgAbi<'_, Ty>) {
     if ret.layout.fields.count() > 2 || ret.layout.size.bits() > 64 {

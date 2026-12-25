@@ -3099,6 +3099,7 @@ impl Target {
             | Arch::Sparc
             | Arch::Sparc64
             | Arch::SpirV
+            | Arch::V810
             | Arch::Wasm32
             | Arch::Wasm64
             | Arch::X86

@@ -616,6 +616,19 @@ impl<'tcx> CheckAttrVisitor<'tcx> {
         }
     }
 
+    /// Checks if `#[interrupt]` is applied to a function definition.
+    fn check_interrupt(&self, attr_span: Span, target_span: Span, target: Target) {
+        if matches!(target, Target::Fn) {
+            return;
+        }
+
+        self.dcx().emit_err(diagnostics::InterruptAttributeNotAllowed {
+            attr_span,
+            not_fn: target_span,
+            help: (),
+        });
+    }
+
     fn check_doc_alias_value(&self, span: Span, hir_id: HirId, target: Target, alias: Symbol) {
         if let Some(location) = match target {
             Target::AssocTy(_) => {

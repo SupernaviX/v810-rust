@@ -1286,16 +1286,18 @@ fn next_va_arg_place_value<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>>(
             AllowHigherAlign::No,
             ForceRightAdjust::Yes,
         ),
+        Arch::V810 => emit_ptr_va_arg(
+            bx,
+            addr,
+            layout,
+            PassMode::Direct,
+            SlotSize::Bytes4,
+            AllowHigherAlign::No,
+            ForceRightAdjust::No,
+        ),
 
         Arch::Bpf => bug!("bpf does not support c-variadic functions"),
         Arch::SpirV => bug!("spirv does not support c-variadic functions"),
-
-        Arch::V810 => {
-            std::assert_matches!(stability, CVariadicStatus::Unstable { .. });
-
-            // Clang uses the LLVM implementation for these architectures.
-            bx.va_arg(addr.immediate(), layout.llvm_type(bx.cx))
-        }
 
         Arch::Other(ref arch) => {
             std::assert_matches!(stability, CVariadicStatus::Unstable { .. });
