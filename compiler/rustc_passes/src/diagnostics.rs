@@ -11,6 +11,31 @@ use rustc_span::{DUMMY_SP, Ident, Span, Symbol};
 use crate::check_attr::ProcMacroKind;
 
 #[derive(Diagnostic)]
+pub(crate) enum CBufferLengthParameter<'tcx> {
+    #[diag("invalid parameter `{$name}` in `lint::c_buffer_length`")]
+    Missing {
+        #[primary_span]
+        span: Span,
+        #[label("the name must refer to a parameter of this function")]
+        fn_span: Span,
+        name: Symbol,
+    },
+    #[diag("invalid parameter `{$name}` in `lint::c_buffer_length`")]
+    #[help("{$reason}")]
+    WrongType {
+        #[primary_span]
+        span: Span,
+        #[context]
+        fn_span: Span,
+        #[label("this parameter has type `{$ty}`")]
+        param_span: Span,
+        name: Symbol,
+        ty: Ty<'tcx>,
+        reason: &'static str,
+    },
+}
+
+#[derive(Diagnostic)]
 #[diag("`{$no_mangle_attr}` attribute may not be used in combination with `{$export_name_attr}`")]
 pub(crate) struct MixedExportNameAndNoMangle {
     #[label("`{$no_mangle_attr}` is ignored")]
@@ -44,47 +69,10 @@ pub(crate) struct DocAliasNotAnAlias {
 }
 
 #[derive(Diagnostic)]
-#[diag(
-    "`#[doc(fake_variadic)]` must be used on the first of a set of tuple or fn pointer trait impls with varying arity"
-)]
-pub(crate) struct DocFakeVariadicNotValid {
-    #[primary_span]
-    pub span: Span,
-}
-
-#[derive(Diagnostic)]
-#[diag("`#[doc(keyword = \"...\")]` should be used on impl blocks")]
-pub(crate) struct DocKeywordOnlyImpl {
-    #[primary_span]
-    pub span: Span,
-}
-
-#[derive(Diagnostic)]
 #[diag("`#[doc(search_unbox)]` should be used on generic structs and enums")]
 pub(crate) struct DocSearchUnboxInvalid {
     #[primary_span]
     pub span: Span,
-}
-
-#[derive(Diagnostic)]
-#[diag("this attribute can only be applied to an `extern crate` item")]
-#[note(
-    "read <https://doc.rust-lang.org/unstable-book/language-features/doc-masked.html> for more information"
-)]
-pub(crate) struct DocMaskedOnlyExternCrate {
-    #[label("only applicable on `extern crate` items")]
-    pub attr_span: Span,
-    #[label("not an `extern crate` item")]
-    pub item_span: Span,
-}
-
-#[derive(Diagnostic)]
-#[diag("this attribute cannot be applied to an `extern crate self` item")]
-pub(crate) struct DocMaskedNotExternCrateSelf {
-    #[label("not applicable on `extern crate self` items")]
-    pub attr_span: Span,
-    #[label("`extern crate self` defined here")]
-    pub item_span: Span,
 }
 
 #[derive(Diagnostic)]
@@ -103,10 +91,6 @@ pub(crate) struct ReprConflicting {
     #[primary_span]
     pub hint_spans: Vec<Span>,
 }
-
-#[derive(Diagnostic)]
-#[diag("conflicting representation hints", code = E0566)]
-pub(crate) struct ReprConflictingLint;
 
 #[derive(Diagnostic)]
 #[diag("couldn't read {$file}: {$error}")]
@@ -141,7 +125,12 @@ pub(crate) enum UnusedNote {
 #[derive(Diagnostic)]
 #[diag("unused attribute")]
 pub(crate) struct Unused {
-    #[suggestion("remove this attribute", code = "", applicability = "machine-applicable")]
+    #[suggestion(
+        "remove this attribute",
+        code = "",
+        applicability = "machine-applicable",
+        style = "label"
+    )]
     pub attr_span: Span,
     #[subdiagnostic]
     pub note: UnusedNote,
@@ -866,57 +855,8 @@ pub(crate) struct UnknownFormatParameterForOnUnimplementedAttr {
 }
 
 #[derive(Diagnostic)]
-#[diag("unknown parameter `{$name}`")]
-#[help(r#"expect either a generic argument name or {"`{Self}`"} as format argument"#)]
-pub(crate) struct OnMoveMalformedFormatLiterals {
-    pub name: Symbol,
-}
-
-#[derive(Diagnostic)]
-#[diag("unknown parameter `{$name}`")]
-#[help(r#"expect either a generic argument name or {"`{Self}`"} as format argument"#)]
-pub(crate) struct OnConstMalformedFormatLiterals {
-    pub name: Symbol,
-}
-
-#[derive(Diagnostic)]
 #[diag("unused target expression is specified for glob or list delegation")]
 pub(crate) struct GlobOrListDelegationUnusedTargetExpr {
-    #[primary_span]
-    pub span: Span,
-}
-
-#[derive(Diagnostic)]
-#[diag("unknown parameter `{$name}`")]
-#[help(r#"expect either a generic argument name, {"`{this}`"}, {"`{expected}`"} or {"`{found}`"} as format argument"#)]
-pub(crate) struct OnTypeErrorMalformedFormatLiterals {
-    pub name: Symbol,
-}
-
-#[derive(Diagnostic)]
-#[diag(
-    "`#[diagnostic::on_type_error]` only supports exactly one ADT generic parameter, but found `{$count}`"
-)]
-pub(crate) struct OnTypeErrorNotExactlyOneGeneric {
-    pub count: usize,
-}
-
-#[derive(Diagnostic)]
-#[diag("extern mutable statics are incompatible with the `linkage` attribute")]
-#[note(
-    "the `linkage` attribute on extern statics generates a symbol that contains the address of \
-    another static. Making the extern static mutable would allow changing the address, rather \
-    than the static the address is pointing to"
-)]
-pub(crate) struct StaticMutLinkage {
-    #[primary_span]
-    pub span: Span,
-}
-
-#[derive(Diagnostic)]
-#[diag("`const fn` are incompatible with the `linkage` attribute")]
-#[note("`const fn` may be called at compile time, which happens before linking")]
-pub(crate) struct ConstFnLinkage {
     #[primary_span]
     pub span: Span,
 }

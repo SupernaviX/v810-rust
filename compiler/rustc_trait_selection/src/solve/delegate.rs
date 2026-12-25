@@ -5,7 +5,6 @@ use std::ops::{ControlFlow, Deref};
 use rustc_attr_ir::lang_items::LangItem;
 use rustc_data_structures::fx::{FxHashMap, FxHashSet};
 use rustc_hir::CRATE_HIR_ID;
-use rustc_hir::def::Namespace;
 use rustc_hir::def_id::{CRATE_DEF_ID, DefId, LOCAL_CRATE};
 use rustc_infer::infer::canonical::query_response::make_query_region_constraints;
 use rustc_infer::infer::canonical::{
@@ -19,7 +18,6 @@ use rustc_infer::traits::solve::{
 use rustc_lint_defs::builtin::RECURSION_DEPTH_EXCEEDING_LIMIT;
 use rustc_middle::traits::query::NoSolution;
 use rustc_middle::traits::solve::MaybeInfo;
-use rustc_middle::ty::print::{FmtPrinter, Print};
 use rustc_middle::ty::transmute::Answer;
 use rustc_middle::ty::{
     self, CanonicalizerState, MayBeErased, Region, Ty, TyCtxt, TypeFlags, TypeFoldable,
@@ -27,11 +25,12 @@ use rustc_middle::ty::{
 };
 use rustc_next_trait_solver::solve::{GoalStalledOn, GoalStalledOnOpaques, TyOrConstInferVar};
 use rustc_span::{DUMMY_SP, Span};
-use rustc_structures::Limit;
 use rustc_transmute::TransmuteTypeEnv;
 use thin_vec::{ThinVec, thin_vec};
 
 use super::inspect::InferCtxtProofTreeExt;
+use crate::error_reporting::InferCtxtErrorExt;
+use crate::error_reporting::traits::OverflowCause;
 use crate::solve::inspect::{self, InspectConfig, ProofTreeVisitor};
 use crate::traits::{EvaluateConstErr, ObligationCause, implicit_fast_path, specialization_graph};
 
@@ -64,9 +63,7 @@ impl<'tcx> SolverDelegate<'tcx> {
 
 /// Create a [`ComputeGoalFastPathOutcome`] signalling the goal is stalled
 /// on a list of [`ty::GenericArg`]
-fn goal_stalled_on_args<'tcx>(
-    stalled_vars: ThinVec<TyOrConstInferVar>,
-) -> ComputeGoalFastPathOutcome<'tcx> {
+fn goal_stalled_on_args(stalled_vars: ThinVec<TyOrConstInferVar>) -> ComputeGoalFastPathOutcome {
     ComputeGoalFastPathOutcome::TriviallyStalled {
         stalled_on: GoalStalledOn {
             stalled_vars,
@@ -80,9 +77,9 @@ fn goal_stalled_on_args<'tcx>(
 /// Create a [`ComputeGoalFastPathOutcome`] signalling the  goal is stalled
 /// on a list of [`ty::GenericArg`] *or* the opaque type storage being nonempty.
 ///
-fn goal_stalled_on_args_or_nonempty_opaques<'tcx>(
+fn goal_stalled_on_args_or_nonempty_opaques(
     stalled_vars: ThinVec<TyOrConstInferVar>,
-) -> ComputeGoalFastPathOutcome<'tcx> {
+) -> ComputeGoalFastPathOutcome {
     ComputeGoalFastPathOutcome::TriviallyStalled {
         stalled_on: GoalStalledOn {
             stalled_vars,
@@ -152,11 +149,11 @@ impl<'tcx> rustc_next_trait_solver::delegate::SolverDelegate for SolverDelegate<
         &self,
         goal: Goal<'tcx, ty::Predicate<'tcx>>,
         span: Span,
-    ) -> ComputeGoalFastPathOutcome<'tcx> {
+    ) -> ComputeGoalFastPathOutcome {
         use ComputeGoalFastPathOutcome as Outcome;
 
         // FIXME(-Zassumptions-on-binders): actually handle fast path
-        if self.tcx.assumptions_on_binders() {
+        if self.tcx.assumptions_on_binders_any() {
             return Outcome::NoFastPath;
         }
 
@@ -287,7 +284,7 @@ impl<'tcx> rustc_next_trait_solver::delegate::SolverDelegate for SolverDelegate<
                 }
 
                 match (self.shallow_resolve(a).kind(), self.shallow_resolve(b).kind()) {
-                    (&ty::Infer(ty::TyVar(a_vid)), &ty::Infer(ty::TyVar(b_vid))) => {
+                    (ty::Infer(ty::TyVar(a_vid)), ty::Infer(ty::TyVar(b_vid))) => {
                         self.sub_unify_ty_vids_raw(a_vid, b_vid);
                         goal_stalled_on_args(thin_vec![
                             TyOrConstInferVar::Ty(a_vid),
@@ -387,15 +384,17 @@ impl<'tcx> rustc_next_trait_solver::delegate::SolverDelegate for SolverDelegate<
     fn make_deduplicated_region_constraints(
         &self,
     ) -> Vec<(ty::RegionConstraint<'tcx>, ty::VisibleForLeakCheck)> {
-        // Cannot use `take_registered_region_obligations` as we may compute the response
+        // Cannot use `take_registered_type_outlives_constraints` as we may compute the response
         // inside of a `probe` whenever we have multiple choices inside of the solver.
-        let region_obligations = self.0.inner.borrow().region_obligations().to_owned();
+        let type_outlives_constraints =
+            self.0.inner.borrow().type_outlives_constraints().to_owned();
         let region_assumptions = self.0.inner.borrow().region_assumptions().to_owned();
         let region_constraints = self.0.with_region_constraints(|region_constraints| {
             make_query_region_constraints(
-                region_obligations,
+                type_outlives_constraints,
                 region_constraints,
                 region_assumptions,
+                None,
             )
         });
 
@@ -546,45 +545,29 @@ impl<'tcx> rustc_next_trait_solver::delegate::SolverDelegate for SolverDelegate<
                 // We do this in the decorator as that avoids the work
                 // if we don't actually emit the lint.
                 let goal = self.deeply_resolve_ignoring_regions(goal);
-                let recursion_limit = if let Some(specified_limit) = tcx.next_solver_overflow_fcw_limit()
-                {
-                    // Double default limit allows us to see the whole chain.
-                    usize::min(specified_limit, tcx.recursion_limit().0 * 2)
-                } else {
-                    usize::min(16, tcx.recursion_limit().0)
-                };
-                let mut visitor = OverflowedGoalChain {
-                    span,
-                    predicates: vec![],
-                    recursion_limit,
-                };
+                let recursion_limit =
+                    if let Some(specified_limit) = tcx.next_solver_overflow_fcw_limit() {
+                        // Double default limit allows us to see the whole chain.
+                        usize::min(specified_limit, tcx.recursion_limit().0 * 2)
+                    } else {
+                        usize::min(16, tcx.recursion_limit().0)
+                    };
+                let mut visitor = OverflowedGoalChain { span, predicates: vec![], recursion_limit };
 
                 let _ = self.with_disabled_next_solver_overflow_fcw(|| {
                     self.visit_proof_tree(goal, &mut visitor)
                 });
 
-                // FIXME: share this with overflow error in fulfillment instead of duplicating.
-                let pred_str = |pred: ty::Predicate<'tcx>| {
-                    let s = pred.to_string();
-                    if s.len() > 80 {
-                        let mut p: FmtPrinter<'_, '_> =
-                            FmtPrinter::new_with_limit(tcx, Namespace::TypeNS, Limit(10));
-                        pred.print(&mut p).unwrap();
-                        p.into_buffer()
-                    } else {
-                        s
-                    }
-                };
-                diag.primary_message(format!(
-                    "overflow evaluating the requirement `{}`",
-                    pred_str(goal.predicate),
-                ));
+                let pred = self.tcx.short_string(goal.predicate, diag.long_ty_path());
+                diag.primary_message(format!("overflow evaluating the requirement `{pred}`"));
                 for p in visitor.predicates.into_iter().skip(1) {
-                    diag.note(format!("which requires `{}`", pred_str(p)));
+                    let p = self.tcx.short_string(p, diag.long_ty_path());
+                    diag.note(format!("which requires `{p}`"));
                 }
                 diag.note("and so on...");
                 diag.help(
-                    "consider adding a manual `impl` of auto traits like `Send` for intermediate types, if auto traits are involved",
+                    "consider adding a manual `impl` of auto traits like `Send` for intermediate \
+                     types, if auto traits are involved",
                 );
                 diag.help(format!(
                     "or consider increasing the recursion limit by adding a \
@@ -592,8 +575,20 @@ impl<'tcx> rustc_next_trait_solver::delegate::SolverDelegate for SolverDelegate<
                     tcx.recursion_limit() * 2,
                     tcx.crate_name(LOCAL_CRATE),
                 ));
-                diag.note("this lint is attached to the whole crate and can't be disabled on a per-function basis");
+                diag.note(
+                    "this lint is attached to the whole crate and can't be disabled on a \
+                     per-function basis",
+                );
             }),
+        )
+    }
+
+    fn report_normalization_overflow(&self, alias: ty::AliasTerm<'tcx>) -> ! {
+        self.err_ctxt().report_overflow_error(
+            OverflowCause::DeeplyNormalize(alias),
+            DUMMY_SP,
+            true,
+            |_| {},
         )
     }
 }

@@ -5,6 +5,7 @@ use rustc_errors::codes::*;
 use rustc_errors::{
     Applicability, Diag, DiagArgValue, DiagCtxtHandle, Diagnostic, E0264, Level, MultiSpan,
 };
+use rustc_lint_defs::LintName;
 use rustc_macros::{Diagnostic, Subdiagnostic};
 use rustc_span::{Ident, Span, Symbol};
 use rustc_target::spec::TargetTuple;
@@ -19,6 +20,27 @@ pub(crate) struct RustcLegacyConstGenericsOnly {
     pub attr_span: Span,
     #[label("non-const generic parameter")]
     pub param_span: Span,
+}
+
+#[derive(Diagnostic)]
+#[diag("this attribute can only be applied to an `extern crate` item")]
+#[note(
+    "read <https://doc.rust-lang.org/unstable-book/language-features/doc-masked.html> for more information"
+)]
+pub(crate) struct DocMaskedOnlyExternCrate {
+    #[label("only applicable on `extern crate` items")]
+    pub attr_span: Span,
+    #[label("not an `extern crate` item")]
+    pub item_span: Span,
+}
+
+#[derive(Diagnostic)]
+#[diag("this attribute cannot be applied to an `extern crate self` item")]
+pub(crate) struct DocMaskedNotExternCrateSelf {
+    #[label("not applicable on `extern crate self` items")]
+    pub attr_span: Span,
+    #[label("`extern crate self` defined here")]
+    pub item_span: Span,
 }
 
 #[derive(Diagnostic)]
@@ -174,12 +196,6 @@ struct IllFormedAttributeInputHelp {
 
 #[derive(Diagnostic)]
 #[diag("unused attribute")]
-#[note(
-    "{$valid_without_list ->
-        [true] using `{$attr_path}` with an empty list is equivalent to not using a list at all
-        *[other] using `{$attr_path}` with an empty list has no effect
-    }"
-)]
 pub(crate) struct EmptyAttributeList {
     #[suggestion(
         "{$valid_without_list ->
@@ -187,11 +203,27 @@ pub(crate) struct EmptyAttributeList {
             *[other] remove this attribute
         }",
         code = "",
-        applicability = "machine-applicable"
+        applicability = "machine-applicable",
+        style = "label"
     )]
     pub attr_span: Span,
     pub attr_path: String,
     pub valid_without_list: bool,
+    #[subdiagnostic]
+    pub note: EmptyAttributeListNote,
+}
+
+#[derive(Subdiagnostic)]
+pub(crate) enum EmptyAttributeListNote {
+    #[note(
+        "{$valid_without_list ->
+        [true] using `{$attr_path}` with an empty list is equivalent to not using a list at all
+        *[other] using `{$attr_path}` with an empty list has no effect
+    }"
+    )]
+    Default { attr_path: String, valid_without_list: bool },
+    #[note("attribute `{$name}` without any lints has no effect")]
+    Lints { name: Symbol },
 }
 
 #[derive(Diagnostic)]
@@ -271,7 +303,7 @@ pub(crate) struct DocUnknownInclude {
 pub(crate) struct DocUnknownSpotlight {
     #[suggestion(
         "use `notable_trait` instead",
-        style = "short",
+        style = "label",
         applicability = "machine-applicable",
         code = "notable_trait"
     )]
@@ -364,6 +396,13 @@ pub(crate) struct AttrCrateLevelOnly {
 pub(crate) struct DoNotRecommendDoesNotExpectArgs;
 
 #[derive(Diagnostic)]
+#[diag("`#[lint::c_buffer_length]` expects two distinct parameter names")]
+pub(crate) struct InvalidCBufferLength {
+    #[primary_span]
+    pub span: Span,
+}
+
+#[derive(Diagnostic)]
 #[diag("`#[diagnostic::opaque]` does not expect any arguments")]
 pub(crate) struct OpaqueDoesNotExpectArgs;
 
@@ -375,7 +414,12 @@ pub(crate) struct UnknownCrateTypes {
 }
 
 #[derive(Subdiagnostic)]
-#[suggestion("did you mean", code = r#""{snippet}""#, applicability = "maybe-incorrect")]
+#[suggestion(
+    "there is a similarly named crate type",
+    code = r#""{snippet}""#,
+    applicability = "maybe-incorrect",
+    style = "verbose"
+)]
 pub(crate) struct UnknownCrateTypesSuggestion {
     #[primary_span]
     pub span: Span,
@@ -470,6 +514,23 @@ pub(crate) struct MissingOptionsForDiagnosticAttribute {
 )]
 pub(crate) struct NonMetaItemDiagnosticAttribute;
 
+#[derive(Diagnostic)]
+#[diag(
+    "the `diagnostic::on_const` attribute can only be applied to non-const trait implementations"
+)]
+pub(crate) struct DiagnosticOnConstOnlyForNonConstTraitImpls {
+    #[label("this is a const trait implementation")]
+    pub item_span: Span,
+}
+
+#[derive(Diagnostic)]
+#[diag(
+    "`#[diagnostic::on_type_error]` only supports exactly one ADT generic parameter, but found `{$count}`"
+)]
+pub(crate) struct OnTypeErrorNotExactlyOneGeneric {
+    pub count: usize,
+}
+
 #[derive(Diagnostic, Clone, Copy)]
 pub(crate) enum FormatWarning {
     #[diag("positional arguments are not permitted in diagnostic attributes")]
@@ -499,6 +560,20 @@ pub(crate) enum FormatWarning {
         attr: &'static str,
         allowed: &'static str,
     },
+
+    #[diag("unknown parameter `{$name}`")]
+    #[help(r#"expect either a generic argument name or {"`{Self}`"} as format argument"#)]
+    UnknownOnConstParam { name: Symbol },
+
+    #[diag("unknown parameter `{$name}`")]
+    #[help(r#"expect either a generic argument name or {"`{Self}`"} as format argument"#)]
+    UnknownOnMoveParam { name: Symbol },
+
+    #[diag("unknown parameter `{$name}`")]
+    #[help(
+        r#"expect either a generic argument name, {"`{this}`"}, {"`{expected}`"} or {"`{found}`"} as format argument"#
+    )]
+    UnknownOnTypeErrorParam { name: Symbol },
 }
 
 #[derive(Subdiagnostic)]
@@ -673,7 +748,8 @@ pub(crate) mod unexpected_cfg_name {
     #[suggestion(
         "found config with similar value",
         applicability = "maybe-incorrect",
-        code = "{code}"
+        code = "{code}",
+        style = "verbose"
     )]
     pub(crate) struct FoundWithSimilarValue {
         #[primary_span]
@@ -781,7 +857,8 @@ pub(crate) mod unexpected_cfg_value {
         #[suggestion(
             "specify a config value",
             code = r#" = "{first_possibility}""#,
-            applicability = "maybe-incorrect"
+            applicability = "maybe-incorrect",
+            style = "verbose"
         )]
         SpecifyValue {
             #[primary_span]
@@ -791,7 +868,12 @@ pub(crate) mod unexpected_cfg_value {
     }
 
     #[derive(Subdiagnostic)]
-    #[suggestion("remove the value", code = "", applicability = "maybe-incorrect")]
+    #[suggestion(
+        "remove the value",
+        code = "",
+        applicability = "maybe-incorrect",
+        style = "verbose"
+    )]
     pub(crate) struct RemoveValueSuggestion {
         #[primary_span]
         pub span: Span,
@@ -949,6 +1031,24 @@ pub(crate) struct ToolReserved {
 }
 
 #[derive(Diagnostic)]
+#[diag("unrecognized tool option `{$option}`")]
+pub(crate) struct UnrecognizedToolOption {
+    #[primary_span]
+    pub(crate) span: Span,
+    pub(crate) option: AttrPath,
+}
+
+#[derive(Diagnostic)]
+#[diag(
+    "the tool attribute `{$tool}` is predefined and cannot be marked as being available for reflection"
+)]
+pub(crate) struct PredefinedToolReflective {
+    #[primary_span]
+    pub(crate) span: Span,
+    pub(crate) tool: Ident,
+}
+
+#[derive(Diagnostic)]
 #[diag("unknown diagnostic attribute")]
 pub(crate) struct UnknownDiagnosticAttribute {
     #[subdiagnostic]
@@ -1058,13 +1158,6 @@ pub(crate) struct DocAttrNotCrateLevel {
     #[primary_span]
     pub span: Span,
     pub attr_name: Symbol,
-}
-
-#[derive(Diagnostic)]
-#[diag("`#[doc(...)]` isn't allowed on parameters")]
-pub(crate) struct DocAttrNotParameters {
-    #[primary_span]
-    pub span: Span,
 }
 
 #[derive(Diagnostic)]
@@ -1339,14 +1432,23 @@ pub(crate) struct UnknownVersionLiteral {
 }
 
 #[derive(Diagnostic)]
-#[diag("multiple `{$name}` attributes")]
-pub struct UnusedMultiple {
+#[diag("duplicate `{$name}` attributes")]
+pub struct DuplicateAttribute {
     #[primary_span]
-    #[suggestion("remove this attribute", code = "", applicability = "unspecified")]
+    #[suggestion(
+        "remove this attribute",
+        code = "",
+        applicability = "unspecified",
+        style = "label"
+    )]
     pub this: Span,
     #[note("attribute also specified here")]
     pub other: Span,
     pub name: Symbol,
+    #[warning(
+        "this was previously accepted by the compiler but is being phased out; it will become a hard error in a future release!"
+    )]
+    pub warning: bool,
 }
 
 #[derive(Diagnostic)]
@@ -1461,8 +1563,9 @@ pub(crate) struct InvalidTarget {
 #[derive(Subdiagnostic)]
 pub(crate) enum InvalidTargetHelp {
     #[multipart_suggestion(
-        "did you mean to use `#[export_name]`?",
-        applicability = "maybe-incorrect"
+        "you might have meant to use `#[export_name]`",
+        applicability = "maybe-incorrect",
+        style = "label"
     )]
     UseExportName {
         #[suggestion_part(code = "unsafe(")]
@@ -1720,7 +1823,7 @@ impl<'a> Diagnostic<'a> for AttributeParseError<'_> {
         match &self.reason {
             AttributeParseErrorReason::ExpectedStringLiteral { byte_string } => {
                 if let Some(start_point_span) = byte_string {
-                    diag.span_suggestion_short(
+                    diag.span_suggestion_label(
                         *start_point_span,
                         "consider removing the prefix",
                         "",
@@ -1962,6 +2065,26 @@ pub(crate) struct EmptyLinkName {
 pub(crate) struct Link;
 
 #[derive(Diagnostic)]
+#[diag("extern mutable statics are incompatible with the `linkage` attribute")]
+#[note(
+    "the `linkage` attribute on extern statics generates a symbol that contains the address of \
+    another static. Making the extern static mutable would allow changing the address, rather \
+    than the static the address is pointing to"
+)]
+pub(crate) struct StaticMutLinkage {
+    #[primary_span]
+    pub span: Span,
+}
+
+#[derive(Diagnostic)]
+#[diag("`const fn` are incompatible with the `linkage` attribute")]
+#[note("`const fn` may be called at compile time, which happens before linking")]
+pub(crate) struct ConstFnLinkage {
+    #[primary_span]
+    pub span: Span,
+}
+
+#[derive(Diagnostic)]
 #[diag("link kind `framework` is only supported on Apple targets", code = E0455)]
 pub(crate) struct LinkFrameworkApple {
     #[primary_span]
@@ -2166,7 +2289,7 @@ pub(crate) struct ExpectedComma {
         "try adding `,` here",
         code = ",",
         applicability = "maybe-incorrect",
-        style = "short"
+        style = "label"
     )]
     pub span: Span,
     #[subdiagnostic]
@@ -2174,23 +2297,10 @@ pub(crate) struct ExpectedComma {
 }
 
 #[derive(Subdiagnostic)]
-#[suggestion("try adding `,` here", code = ",", applicability = "maybe-incorrect", style = "short")]
+#[suggestion("try adding `,` here", code = ",", applicability = "maybe-incorrect", style = "label")]
 pub(crate) struct AdditionalCommaSuggestion {
     #[primary_span]
     pub span: Span,
-}
-
-#[derive(Diagnostic)]
-#[diag("unused attribute")]
-pub(crate) struct UnusedDuplicate {
-    #[suggestion("remove this attribute", code = "", applicability = "unspecified")]
-    pub this: Span,
-    #[note("attribute also specified here")]
-    pub other: Span,
-    #[warning(
-        "this was previously accepted by the compiler but is being phased out; it will become a hard error in a future release!"
-    )]
-    pub warning: bool,
 }
 
 #[derive(Diagnostic)]
@@ -2231,25 +2341,18 @@ pub(crate) struct MalformedLintAttributeInput {
 pub(crate) enum MalformedLintAttributeInputHelp {
     #[help("try using `#[{$kind}({$sym})]`")]
     StrLit { sym: Symbol, kind: Symbol },
+    #[suggestion(
+        "to provide a reason, use `reason = \"\"`",
+        code = "reason",
+        applicability = "machine-applicable",
+        style = "verbose"
+    )]
+    Reason {
+        #[primary_span]
+        reason_span: Span,
+    },
     #[help("for example, write `#[{$kind}(dead_code)]` for `dead_code`")]
     Other { kind: Symbol },
-}
-
-#[derive(Subdiagnostic)]
-pub(crate) enum UnusedNote {
-    #[note("attribute `{$name}` with an empty list has no effect")]
-    EmptyList { name: Symbol },
-    #[note("attribute `{$name}` without any lints has no effect")]
-    NoLints { name: Symbol },
-}
-
-#[derive(Diagnostic)]
-#[diag("unused attribute")]
-pub(crate) struct Unused {
-    #[suggestion("remove this attribute", code = "", applicability = "machine-applicable")]
-    pub attr_span: Span,
-    #[subdiagnostic]
-    pub note: UnusedNote,
 }
 
 #[derive(Diagnostic)]
@@ -2265,9 +2368,139 @@ pub(crate) struct DocKeywordAttributeNotAnonConst {
 }
 
 #[derive(Diagnostic)]
+#[diag(
+    "`#[doc(fake_variadic)]` must be used on the first of a set of tuple or fn pointer trait impls with varying arity"
+)]
+pub(crate) struct DocFakeVariadicNotValid {
+    #[primary_span]
+    pub span: Span,
+}
+
+#[derive(Diagnostic)]
+#[diag("`#[doc(fake_variadic)]` should be used on impl blocks")]
+pub(crate) struct DocFakeVariadicOnlyImpl {
+    #[primary_span]
+    pub span: Span,
+}
+
+#[derive(Diagnostic)]
 #[diag("the `lint::{$unknown}` attribute is not recognized")]
 pub(crate) struct UnknownLintHelper {
     #[primary_span]
     pub span: Span,
     pub unknown: Symbol,
+}
+
+#[derive(Diagnostic)]
+#[diag("unused doc comment")]
+pub(crate) struct BuiltinUnusedDocComment {
+    #[subdiagnostic]
+    pub sub: BuiltinUnusedDocCommentSub,
+    pub target: &'static str,
+    #[primary_span]
+    #[label("rustdoc does not generate documentation for {$target}")]
+    pub label: Span,
+    #[context]
+    pub context: Span,
+}
+
+#[derive(Subdiagnostic)]
+pub(crate) enum BuiltinUnusedDocCommentSub {
+    #[help("use `//` for a plain comment")]
+    PlainHelp,
+    #[help("use `/* */` for a plain comment")]
+    BlockHelp,
+}
+
+#[derive(Diagnostic)]
+#[diag("lint name `{$lint_name}` is deprecated and may not have an effect in the future")]
+pub(crate) struct DeprecatedLintName {
+    pub lint_name: LintName,
+    #[suggestion("change it to", code = "{replacement}", applicability = "machine-applicable")]
+    pub suggestion: Span,
+    pub replacement: LintName,
+}
+
+#[derive(Diagnostic)]
+#[diag("unknown tool name `{$tool_name}` found in scoped lint: `{$lint_name}`", code = E0710)]
+pub(crate) struct UnknownToolInScopedLint {
+    #[primary_span]
+    pub span: Option<Span>,
+    pub tool_name: Symbol,
+    pub lint_name: LintName,
+    #[help("add `#![register_tool({$tool_name})]` to the crate root")]
+    pub is_nightly_build: bool,
+}
+
+#[derive(Diagnostic)]
+#[diag("lint `{$name}` has been renamed to `{$replacement}`")]
+pub(crate) struct RenamedLint {
+    pub name: LintName,
+    pub replacement: LintName,
+    #[subdiagnostic]
+    pub suggestion: RenamedLintSuggestion,
+}
+
+#[derive(Subdiagnostic)]
+pub enum RenamedLintSuggestion {
+    #[suggestion(
+        "use the new name",
+        code = "{replacement}",
+        applicability = "machine-applicable",
+        style = "short"
+    )]
+    WithSpan {
+        #[primary_span]
+        suggestion: Span,
+        replacement: LintName,
+    },
+    #[help("use the new name `{$replacement}`")]
+    WithoutSpan { replacement: LintName },
+}
+
+#[derive(Diagnostic)]
+#[diag("unknown lint: `{$name}`")]
+pub(crate) struct UnknownLint {
+    pub name: LintName,
+    #[subdiagnostic]
+    pub suggestion: Option<UnknownLintSuggestion>,
+}
+
+#[derive(Subdiagnostic)]
+pub enum UnknownLintSuggestion {
+    #[suggestion(
+        "{$from_rustc ->
+            [true] a lint with a similar name exists in `rustc` lints
+            *[false] did you mean
+        }",
+        code = "{replacement}",
+        applicability = "maybe-incorrect"
+    )]
+    WithSpan {
+        #[primary_span]
+        suggestion: Span,
+        replacement: LintName,
+        from_rustc: bool,
+    },
+    #[help(
+        "{$from_rustc ->
+            [true] a lint with a similar name exists in `rustc` lints: `{$replacement}`
+            *[false] did you mean: `{$replacement}`
+        }"
+    )]
+    WithoutSpan { replacement: LintName, from_rustc: bool },
+}
+
+#[derive(Diagnostic)]
+#[diag("lint `{$name}` has been removed: {$reason}")]
+pub(crate) struct RemovedLint {
+    pub name: LintName,
+    pub reason: String,
+}
+
+#[derive(Diagnostic)]
+#[diag("{$level}({$lint_name}) is ignored unless specified at crate level")]
+pub(crate) struct IgnoredUnlessCrateSpecified {
+    pub level: Symbol,
+    pub lint_name: LintName,
 }

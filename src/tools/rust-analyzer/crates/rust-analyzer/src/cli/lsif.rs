@@ -13,13 +13,13 @@ use project_model::{CargoConfig, ProjectManifest, ProjectWorkspace, RustLibSourc
 use rustc_hash::FxHashMap;
 use stdx::format_to;
 use vendored as lsif;
-use vfs::{AbsPathBuf, Vfs};
+use vfs::{AbsPathBuf, LineEndings, Vfs};
 
 mod vendored;
 
 use crate::{
     cli::flags,
-    line_index::{LineEndings, LineIndex, PositionEncoding},
+    line_index::{LineIndex, PositionEncoding},
     lsp::to_proto,
     version::version,
 };
@@ -293,8 +293,8 @@ impl flags::Lsif {
         let load_cargo_config = LoadCargoConfig {
             load_out_dirs_from_check: true,
             with_proc_macro_server: ProcMacroServerChoice::Sysroot,
-            prefill_caches: false,
-            num_worker_threads: 1,
+            prefill_caches: true,
+            num_worker_threads: self.num_threads.unwrap_or_else(num_cpus::get_physical),
             proc_macro_processes: 1,
         };
         let path = AbsPathBuf::assert_utf8(env::current_dir()?.join(self.path));

@@ -12,6 +12,7 @@ use rustc_ast::token::DocFragmentKind;
 use rustc_ast::{AttrStyle, Path, ast};
 use rustc_data_structures::fx::FxIndexMap;
 use rustc_error_messages::{DiagArgValue, IntoDiagArg};
+use rustc_lint_defs::ToolOptions;
 use rustc_macros::{
     Decodable, Decodable_NoContext, Encodable, Encodable_NoContext, PrintAttribute, StableHash,
 };
@@ -27,6 +28,7 @@ use crate::lang_items::LangItem;
 use crate::lint::LintCheck;
 use crate::pretty_printing::PrintAttribute;
 use crate::stability::{DefaultBodyStability, PartialConstStability, Stability};
+use crate::target::Target;
 
 #[derive(Copy, Clone, Debug, StableHash, Encodable, Decodable, PrintAttribute)]
 pub enum EiiImplResolution {
@@ -262,6 +264,7 @@ impl Default for MacroUseArgs {
 pub struct StrippedCfgItem<ScopeId = DefId> {
     pub parent_scope: ScopeId,
     pub ident: Ident,
+    /// If `CfgEntry` is `All`, it will contain only the failed sub-entries
     pub cfg: (CfgEntry, Span),
 }
 
@@ -297,7 +300,7 @@ pub enum MirDialect {
 }
 
 impl IntoDiagArg for MirDialect {
-    fn into_diag_arg(self, _path: &mut Option<PathBuf>) -> DiagArgValue {
+    fn full_string(self) -> DiagArgValue {
         let arg = match self {
             MirDialect::Analysis => "analysis",
             MirDialect::Built => "built",
@@ -316,7 +319,7 @@ pub enum MirPhase {
 }
 
 impl IntoDiagArg for MirPhase {
-    fn into_diag_arg(self, _path: &mut Option<PathBuf>) -> DiagArgValue {
+    fn full_string(self) -> DiagArgValue {
         let arg = match self {
             MirPhase::Initial => "initial",
             MirPhase::PostCleanup => "post-cleanup",
@@ -612,6 +615,7 @@ pub enum RustcShowSpansKind {
     Expr,
     Ty,
     Path,
+    GenericArgs,
 }
 
 #[derive(Clone, Debug, StableHash, Encodable, Decodable, PrintAttribute)]
@@ -704,24 +708,8 @@ impl RustcAutodiff {
         }
     }
 
-    pub fn source() -> Self {
-        RustcAutodiff {
-            mode: DiffMode::Source,
-            width: 0,
-            ret_activity: DiffActivity::None,
-            input_activity: ThinVec::new(),
-        }
-    }
-
     pub fn is_active(&self) -> bool {
         self.mode != DiffMode::Error
-    }
-
-    pub fn is_source(&self) -> bool {
-        self.mode == DiffMode::Source
-    }
-    pub fn apply_autodiff(&self) -> bool {
-        !matches!(self.mode, DiffMode::Error | DiffMode::Source)
     }
 
     pub fn into_item(
@@ -961,7 +949,7 @@ pub enum AttributeKind {
     Interrupt(Span),
 
     /// Represents `#[lang]`
-    Lang(LangItem),
+    Lang(LangItem, Span),
 
     /// Represents `#[link]`.
     Link(ThinVec<LinkEntry>, Span),
@@ -989,11 +977,30 @@ pub enum AttributeKind {
     /// Represents `#[lint::as_ptr]` (used by the `dangling_pointers_from_temporaries` lint).
     LintAsPtr,
 
+    /// Represents `#[lint::c_buffer_length(pointer, length)]`.
+    LintCBufferLength {
+        pointer: Ident,
+        length: Ident,
+    },
+
     /// Represents `#[allow]`, `#[warn]`, `#[deny]`, `#[forbid]`, and `#[expect]`.
     LintCheck(ThinVec<LintCheck>),
 
+    /// Represents `#[lint::must_match_exhaustively]` (used by the
+    /// `rustc::must_match_exhaustively` lint).
+    LintMustMatchExhaustively(Span),
+
     /// Represents `#[lint::never_returns_null_ptr]` (used by the `useless_ptr_null_checks` lint).
     LintNeverReturnsNullPtr,
+
+    /// Represents `#[lint::no_implicit_autorefs]` (used by the `dangerous_implicit_autorefs` lint).
+    LintNoImplicitAutorefs,
+
+    /// Represents `#[lint::panics_when_zero]` (used by the `unconditional_panic` lint).
+    LintPanicsWhenZero,
+
+    /// Represents `#[lint::pass_by_value)]` (used by the `rustc::disallowed_pass_by_ref` lint).
+    LintPassByValue,
 
     /// Represents `#[lint::should_not_be_called_on_const_items]` (used by the
     /// `const_item_interior_mutations` lint).
@@ -1169,8 +1176,8 @@ pub enum AttributeKind {
 
     /// Represents `#[register_attribute_tool]`, `#[register_lint_tool]` and `#[register_tool]`
     RegisterTool {
-        attr_tools: ThinVec<Ident>,
-        lint_tools: ThinVec<Ident>,
+        attr_tools: ThinVec<(Ident, ToolOptions)>,
+        lint_tools: ThinVec<(Ident, ToolOptions)>,
     },
 
     /// Represents [`#[repr]`](https://doc.rust-lang.org/stable/reference/type-layout.html#representations).
@@ -1219,8 +1226,8 @@ pub enum AttributeKind {
         kind: RustcAssertVarianceKind,
     },
 
-    /// Represents `#[rustc_autodiff]`.
-    RustcAutodiff(Option<Box<RustcAutodiff>>),
+    /// Represents `#[rustc_autodiff(...)]`.
+    RustcAutodiff(Box<RustcAutodiff>),
 
     /// Represents `#[rustc_default_body_unstable]`.
     RustcBodyStability {
@@ -1333,6 +1340,13 @@ pub enum AttributeKind {
     /// Represents the [`rustc_dump_symbol_name`](./attribute.rustc_dump_symbol_name.html) attribute.
     RustcDumpSymbolName(Span),
 
+    /// Represents the [`rustc_dump_target`](./attribute.rustc_dump_target.html) attribute.
+    RustcDumpTarget {
+        span: Span,
+        attr_target: Target,
+        ast_target: String,
+    },
+
     /// Represents `#[rustc_dump_user_args]`
     RustcDumpUserArgs,
 
@@ -1368,8 +1382,10 @@ pub enum AttributeKind {
     /// Represents `#[rustc_insignificant_dtor]`
     RustcInsignificantDtor,
 
-    /// Represents `#[rustc_intrinsic]`
-    RustcIntrinsic,
+    /// Represents `#[rustc_intrinsic]` / `#[rustc_intrinsic(llvm = "...")]`
+    RustcIntrinsic {
+        llvm: Option<Symbol>,
+    },
 
     /// Represents `#[rustc_intrinsic_const_stable_indirect]`
     RustcIntrinsicConstStableIndirect,
@@ -1420,13 +1436,6 @@ pub enum AttributeKind {
         attr_span: Span,
         fn_names: ThinVec<Ident>,
     },
-
-    /// Represents `#[rustc_must_match_exhaustively]`
-    RustcMustMatchExhaustively(Span),
-
-    /// Represents `#[rustc_no_implicit_autorefs]`
-    RustcNoImplicitAutorefs,
-
     /// Represents `#[rustc_no_implicit_bounds]`
     RustcNoImplicitBounds,
 
@@ -1437,7 +1446,7 @@ pub enum AttributeKind {
     RustcNoWritable,
 
     /// Represents `#[rustc_non_const_trait_method]`.
-    RustcNonConstTraitMethod,
+    RustcNonConstTraitMethod(Span),
 
     /// Represents `#[rustc_nonnull_optimization_guaranteed]`.
     RustcNonnullOptimizationGuaranteed,
@@ -1458,18 +1467,13 @@ pub enum AttributeKind {
     /// Represents `#[rustc_offload_kernel]`
     RustcOffloadKernel,
 
-    /// Represents `#[rustc_panics_when_zero]` (used for linting).
-    RustcPanicsWhenZero,
-
     /// Represents `#[rustc_paren_sugar]`.
     RustcParenSugar,
-
-    /// Represents `#[rustc_pass_by_value]` (used by the `rustc_pass_by_value` lint).
-    RustcPassByValue,
 
     /// Represents `#[rustc_pass_indirectly_in_non_rustic_abis]`,
     ///
     /// See `TyAndLayout::pass_indirectly_in_non_rustic_abis` for details.
+    /// Represents `#[rustc_pass_indirectly_in_non_rustic_abis]`
     RustcPassIndirectlyInNonRusticAbis(Span),
 
     /// Represents `#[rustc_preserve_ub_checks]`
@@ -1515,6 +1519,9 @@ pub enum AttributeKind {
 
     /// Represents `#[rustc_strict_coherence]`.
     RustcStrictCoherence(Span),
+
+    /// Represents the trace attribute of the `test` macro.
+    RustcTestEntrypointMarker,
 
     /// Represents `#[rustc_test_marker]`
     RustcTestMarker(Symbol),

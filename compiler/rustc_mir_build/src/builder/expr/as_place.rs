@@ -8,7 +8,7 @@ use rustc_middle::hir::place::{Projection as HirProjection, ProjectionKind as Hi
 use rustc_middle::mir::AssertKind::BoundsCheck;
 use rustc_middle::mir::*;
 use rustc_middle::thir::*;
-use rustc_middle::ty::{self, AdtDef, CanonicalUserTypeAnnotation, Ty, Variance};
+use rustc_middle::ty::{self, AdtDef, CanonicalUserTypeAnnotation, List, Ty, Variance};
 use rustc_span::{Span, bug, span_bug};
 use tracing::{debug, instrument, trace};
 
@@ -111,6 +111,10 @@ fn convert_to_hir_projections_and_truncate_for_capture(
                 // We can stop here as arrays are captured completely.
                 break;
             }
+            ProjectionElem::Wrap(..) => bug!("`Wrap` projections should not occur before borrowck"),
+
+            // FIXME(scrabsha):
+            ProjectionElem::View(_) => unimplemented!(),
         };
         variant = None;
         hir_projections.push(hir_projection);
@@ -317,6 +321,10 @@ impl<'tcx> PlaceBuilder<'tcx> {
         self.project(PlaceElem::Downcast(Some(adt_def.variant(variant_index).name), variant_index))
     }
 
+    pub(crate) fn view(self, fs: &'tcx List<FieldIdx>) -> Self {
+        self.project(PlaceElem::View(fs))
+    }
+
     fn index(self, index: Local) -> Self {
         self.project(PlaceElem::Index(index))
     }
@@ -439,7 +447,7 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                     unpack!(block = this.expr_as_place(block, lhs, mutability, fake_borrow_temps,));
                 if let ty::Adt(adt_def, _) = lhs_expr.ty.kind() {
                     if adt_def.is_enum() {
-                        place_builder = place_builder.downcast(*adt_def, variant_index);
+                        place_builder = place_builder.downcast(adt_def, variant_index);
                     }
                 }
                 block.and(place_builder.field(name, expr.ty))
@@ -543,6 +551,18 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                     this.region_scope_tree.temporary_scope(this.thir[source].temp_scope_id);
                 let temp = unpack!(block = this.as_temp(block, temp_lifetime, source, mutability));
                 block.and(PlaceBuilder::from(temp).project(PlaceElem::UnwrapUnsafeBinder(expr.ty)))
+            }
+            ExprKind::ViewProjection { base } => {
+                let place_builder =
+                    unpack!(block = this.expr_as_place(block, base, mutability, fake_borrow_temps,));
+
+                let ty::View(_, _, fields) = expr.ty.kind() else {
+                    bug!("type of view projection is not a View: {:?}", expr.ty.kind());
+                };
+                let fields = fields.encoded_field_set(this.tcx).map(|field_info| field_info.field_idx);
+                let fields = this.tcx.mk_fields_from_iter(fields);
+
+                block.and(place_builder.view(fields))
             }
 
             ExprKind::Array { .. }
@@ -682,7 +702,7 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                 // though. FIXME: Do we really *need* to count this as a use?
                 // Could partial array tracking work off something else instead?
                 self.cfg.push_fake_read(block, source_info, FakeReadCause::ForIndex, place);
-                let const_ = Const::Ty(self.tcx.types.usize, *len_const);
+                let const_ = Const::Ty(self.tcx.types.usize, len_const);
                 Operand::Constant(Box::new(ConstOperand { span, user_ty: None, const_ }))
             }
             ty::Slice(_elem_ty) => {
@@ -808,7 +828,11 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                     | ProjectionElem::OpaqueCast(..)
                     | ProjectionElem::ConstantIndex { .. }
                     | ProjectionElem::Subslice { .. }
-                    | ProjectionElem::UnwrapUnsafeBinder(_) => (),
+                    | ProjectionElem::UnwrapUnsafeBinder(_)
+                    | ProjectionElem::Wrap(_) => (),
+
+                    // FIXME(scrabsha):
+                    ProjectionElem::View(_) => unimplemented!(),
                 }
             }
         }

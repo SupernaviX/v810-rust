@@ -15,21 +15,17 @@ error: layout_of(Result<[u32; 0], bool>) = Layout {
            largest_niche: Some(
                Niche {
                    offset: Size(0 bytes),
-                   value: u8,
+                   value: bool,
                    valid_range: 0..=1,
                },
            ),
            uninhabited: false,
            variants: Multiple {
-               tag: u8 is 0..=1,
+               tag: bool is 0..=1,
                tag_encoding: Direct,
                tag_field: 0,
                variants: [
                    VariantLayout {
-                       size: Size(4 bytes),
-                       backend_repr: Memory {
-                           sized: true,
-                       },
                        field_offsets: [
                            Size(4 bytes),
                        ],
@@ -40,10 +36,6 @@ error: layout_of(Result<[u32; 0], bool>) = Layout {
                        uninhabited: false,
                    },
                    VariantLayout {
-                       size: Size(2 bytes),
-                       backend_repr: Memory {
-                           sized: true,
-                       },
                        field_offsets: [
                            Size(1 bytes),
                        ],
@@ -53,7 +45,7 @@ error: layout_of(Result<[u32; 0], bool>) = Layout {
                        largest_niche: Some(
                            Niche {
                                offset: Size(1 bytes),
-                               value: u8,
+                               value: bool,
                                valid_range: 0..=1,
                            },
                        ),
@@ -63,7 +55,7 @@ error: layout_of(Result<[u32; 0], bool>) = Layout {
            },
            max_repr_align: None,
            unadjusted_abi_align: Align(4 bytes),
-           repr_c: false,
+           trivial_abi: false,
            randomization_seed: $SEED,
        }
   --> $DIR/zero-sized-array-enum-niche.rs:13:1
@@ -99,10 +91,6 @@ error: layout_of(MultipleAlignments) = Layout {
                tag_field: 0,
                variants: [
                    VariantLayout {
-                       size: Size(2 bytes),
-                       backend_repr: Memory {
-                           sized: true,
-                       },
                        field_offsets: [
                            Size(2 bytes),
                        ],
@@ -113,10 +101,6 @@ error: layout_of(MultipleAlignments) = Layout {
                        uninhabited: false,
                    },
                    VariantLayout {
-                       size: Size(4 bytes),
-                       backend_repr: Memory {
-                           sized: true,
-                       },
                        field_offsets: [
                            Size(4 bytes),
                        ],
@@ -127,10 +111,6 @@ error: layout_of(MultipleAlignments) = Layout {
                        uninhabited: false,
                    },
                    VariantLayout {
-                       size: Size(2 bytes),
-                       backend_repr: Memory {
-                           sized: true,
-                       },
                        field_offsets: [
                            Size(1 bytes),
                        ],
@@ -140,7 +120,7 @@ error: layout_of(MultipleAlignments) = Layout {
                        largest_niche: Some(
                            Niche {
                                offset: Size(1 bytes),
-                               value: u8,
+                               value: bool,
                                valid_range: 0..=1,
                            },
                        ),
@@ -150,7 +130,7 @@ error: layout_of(MultipleAlignments) = Layout {
            },
            max_repr_align: None,
            unadjusted_abi_align: Align(4 bytes),
-           repr_c: false,
+           trivial_abi: false,
            randomization_seed: $SEED,
        }
   --> $DIR/zero-sized-array-enum-niche.rs:21:1
@@ -175,21 +155,17 @@ error: layout_of(Result<[u32; 0], Packed<NonZero<u16>>>) = Layout {
            largest_niche: Some(
                Niche {
                    offset: Size(0 bytes),
-                   value: u8,
+                   value: bool,
                    valid_range: 0..=1,
                },
            ),
            uninhabited: false,
            variants: Multiple {
-               tag: u8 is 0..=1,
+               tag: bool is 0..=1,
                tag_encoding: Direct,
                tag_field: 0,
                variants: [
                    VariantLayout {
-                       size: Size(4 bytes),
-                       backend_repr: Memory {
-                           sized: true,
-                       },
                        field_offsets: [
                            Size(4 bytes),
                        ],
@@ -200,10 +176,6 @@ error: layout_of(Result<[u32; 0], Packed<NonZero<u16>>>) = Layout {
                        uninhabited: false,
                    },
                    VariantLayout {
-                       size: Size(3 bytes),
-                       backend_repr: Memory {
-                           sized: true,
-                       },
                        field_offsets: [
                            Size(1 bytes),
                        ],
@@ -223,7 +195,7 @@ error: layout_of(Result<[u32; 0], Packed<NonZero<u16>>>) = Layout {
            },
            max_repr_align: None,
            unadjusted_abi_align: Align(4 bytes),
-           repr_c: false,
+           trivial_abi: false,
            randomization_seed: $SEED,
        }
   --> $DIR/zero-sized-array-enum-niche.rs:37:1
@@ -263,10 +235,6 @@ error: layout_of(Result<[u32; 0], Packed<U16IsZero>>) = Layout {
                tag_field: 0,
                variants: [
                    VariantLayout {
-                       size: Size(0 bytes),
-                       backend_repr: Memory {
-                           sized: true,
-                       },
                        field_offsets: [
                            Size(0 bytes),
                        ],
@@ -277,10 +245,6 @@ error: layout_of(Result<[u32; 0], Packed<U16IsZero>>) = Layout {
                        uninhabited: false,
                    },
                    VariantLayout {
-                       size: Size(2 bytes),
-                       backend_repr: Memory {
-                           sized: true,
-                       },
                        field_offsets: [
                            Size(0 bytes),
                        ],
@@ -300,7 +264,7 @@ error: layout_of(Result<[u32; 0], Packed<U16IsZero>>) = Layout {
            },
            max_repr_align: None,
            unadjusted_abi_align: Align(4 bytes),
-           repr_c: false,
+           trivial_abi: false,
            randomization_seed: $SEED,
        }
   --> $DIR/zero-sized-array-enum-niche.rs:44:1

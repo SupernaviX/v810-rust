@@ -566,6 +566,14 @@ pub enum ExprKind<'tcx> {
         mutability: Mutability,
         target: Ty<'tcx>,
     },
+
+    /// View projection, ie: `view_projection!(my_struct.{ a, b })`.
+    ///
+    /// We don't need to store the set of viewed fields in this variant because this expression
+    /// evaluates to a `ty::View`, which already encodes the set of viewed fields.
+    ViewProjection {
+        base: ExprId,
+    },
 }
 
 /// Represents the association of a field identifier and an expression.
@@ -662,6 +670,13 @@ pub struct PatExtra<'tcx> {
     /// This is used by some diagnostics for non-exhaustive matches, to map
     /// the pattern node back to the `DefId` of its original constant.
     pub expanded_const: Option<ty::AliasConstKind<'tcx>>,
+
+    /// If present, the original constant value that this array or slice
+    /// pattern node was expanded from by `const_to_pat`.
+    ///
+    /// Match lowering uses this to compare the scrutinee against the original
+    /// constant as a whole, rather than element by element.
+    pub expanded_const_value: Option<ty::Value<'tcx>>,
 
     /// User-written types that must be preserved into MIR so that they can be
     /// checked.
@@ -905,7 +920,7 @@ impl<'tcx> PatRange<'tcx> {
     /// Whether this range covers the full extent of possible values (best-effort, we ignore floats).
     #[inline]
     pub fn is_full_range(&self, tcx: TyCtxt<'tcx>) -> Option<bool> {
-        let (min, max, size, bias) = match *self.ty.kind() {
+        let (min, max, size, bias) = match self.ty.kind() {
             ty::Char => (0, std::char::MAX as u128, Size::from_bits(32), 0),
             ty::Int(ity) => {
                 let size = Integer::from_int_ty(&tcx, ity).size();
@@ -1102,7 +1117,7 @@ impl<'tcx> PatRangeBoundary<'tcx> {
                 a.partial_cmp(&b)
             }
             ty::Int(ity) => {
-                let size = rustc_abi::Integer::from_int_ty(&tcx, *ity).size();
+                let size = rustc_abi::Integer::from_int_ty(&tcx, ity).size();
                 let a = size.sign_extend(a) as i128;
                 let b = size.sign_extend(b) as i128;
                 Some(a.cmp(&b))

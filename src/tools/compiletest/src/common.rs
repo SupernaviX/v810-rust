@@ -329,6 +329,15 @@ pub(crate) struct Config {
     /// bootstrap option `build.compiletest-allow-stage0=true` and specifying `--stage=0`.
     pub(crate) rustc_path: Utf8PathBuf,
 
+    /// Path to the `compiletest-lint-driver` binary.
+    pub(crate) rustc_lint_driver_path: Option<Utf8PathBuf>,
+
+    /// Path to the libdir for the `compiletest-lint-driver` binary.
+    pub(crate) rustc_lint_driver_lib_path: Option<Utf8PathBuf>,
+
+    /// Path to the sysroot for the `compiletest-lint-driver` binary.
+    pub(crate) rustc_lint_driver_sysroot: Option<Utf8PathBuf>,
+
     /// Path to a *staged* **host** platform cargo executable (unless stage 0 is forced). This
     /// staged `cargo` is only used within `run-make` test recipes during recipe run time (and is
     /// *not* used to compile the test recipes), and so must be staged as there may be differences
@@ -614,38 +623,6 @@ pub(crate) struct Config {
     /// Is LLVM a system LLVM.
     pub(crate) system_llvm: bool,
 
-    /// Path to the android tools.
-    ///
-    /// Note: this is only used for android gdb debugger script in the debuginfo test suite.
-    ///
-    /// FIXME: take a look at this; this is piggy-backing off of gdb code paths but only for
-    /// `arm-linux-androideabi` target.
-    pub(crate) android_cross_path: Option<Utf8PathBuf>,
-
-    /// Extra parameter to run adb on `arm-linux-androideabi`.
-    ///
-    /// FIXME: is this *only* `arm-linux-androideabi`, or is it also for other Tier 2/3 android
-    /// targets?
-    ///
-    /// FIXME: take a look at this; this is piggy-backing off of gdb code paths but only for
-    /// `arm-linux-androideabi` target.
-    pub(crate) adb_path: Option<Utf8PathBuf>,
-
-    /// Extra parameter to run test suite on `arm-linux-androideabi`.
-    ///
-    /// FIXME: is this *only* `arm-linux-androideabi`, or is it also for other Tier 2/3 android
-    /// targets?
-    ///
-    /// FIXME: take a look at this; this is piggy-backing off of gdb code paths but only for
-    /// `arm-linux-androideabi` target.
-    pub(crate) adb_test_dir: Option<Utf8PathBuf>,
-
-    /// Status whether android device available or not. When unavailable, this will cause tests to
-    /// panic when the test binary is attempted to be run.
-    ///
-    /// FIXME: take a look at this; this also influences adb in gdb code paths in a strange way.
-    pub(crate) adb_device_status: bool,
-
     /// Verbose dump a lot of info.
     ///
     /// FIXME: this is *way* too coarse; the user can't select *which* info to verbosely dump.
@@ -670,6 +647,9 @@ pub(crate) struct Config {
     /// FIXME: currently, [`CompareMode`] is a mishmash of lot of things (different borrow-checker
     /// model, different trait solver, different debugger, etc.).
     pub(crate) compare_mode: Option<CompareMode>,
+
+    /// UI tests whose output checks are disabled, keyed by test path and revision.
+    pub(crate) ignore_compare_mode_output: HashMap<Utf8PathBuf, HashSet<String>>,
 
     /// If true, this will generate a coverage file with UI test files that run `MachineApplicable`
     /// diagnostics but are missing `run-rustfix` annotations. The generated coverage file is
@@ -789,6 +769,12 @@ pub(crate) struct Config {
 impl Config {
     pub(crate) const DEFAULT_PARALLEL_FRONTEND_THREADS: u32 = 1;
     pub(crate) const DEFAULT_ITERATION_COUNT: u32 = 1;
+
+    pub(crate) fn skip_output_checks(&self, file: &Utf8Path, revision: Option<&str>) -> bool {
+        self.ignore_compare_mode_output
+            .get(file)
+            .is_some_and(|revisions| revisions.contains(revision.unwrap_or_default()))
+    }
 
     /// FIXME: this run scheme is... confusing.
     pub(crate) fn run_enabled(&self) -> bool {

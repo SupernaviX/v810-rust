@@ -412,7 +412,7 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
             tracing_span: SpanGuard::new(),
             extra: (),
         };
-        let frame = M::init_frame(self, pre_frame)?;
+        let frame = M::before_stack_push(self, pre_frame)?;
         self.stack_mut().push(frame);
 
         // Make sure all the constants required by this frame evaluate successfully (post-monomorphization check).
@@ -540,7 +540,7 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
 
                 ty::Tuple(tys) => tys.last().is_none_or(|ty| is_very_trivially_sized(*ty)),
 
-                ty::Pat(ty, ..) => is_very_trivially_sized(*ty),
+                ty::Pat(ty, ..) => is_very_trivially_sized(ty),
 
                 // We don't want to do any queries, so there is not much we can do with ADTs.
                 ty::Adt(..) => false,
@@ -602,6 +602,14 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
     #[inline(always)]
     pub fn storage_live(&mut self, local: mir::Local) -> InterpResult<'tcx> {
         self.storage_live_dyn(local, MemPlaceMeta::None)
+    }
+
+    /// Ensure that a live local has an allocation.
+    pub fn storage_alloc(&mut self, local: mir::Local) -> InterpResult<'tcx> {
+        match self.frame().locals[local].value {
+            LocalValue::Dead => throw_ub!(DeadLocal),
+            LocalValue::Live(_) => interp_ok(()),
+        }
     }
 
     pub fn storage_dead(&mut self, local: mir::Local) -> InterpResult<'tcx> {

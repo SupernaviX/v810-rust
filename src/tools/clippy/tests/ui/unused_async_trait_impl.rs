@@ -158,3 +158,40 @@ mod issue17162 {
         }
     }
 }
+
+mod issue18080 {
+
+    struct ImplicitUnitReturnSig;
+    struct ExplicitUnitReturnSig;
+
+    trait HasAsyncDefaultMethod {
+        async fn do_something();
+    }
+
+    impl HasAsyncDefaultMethod for ImplicitUnitReturnSig {
+        #[allow(clippy::unused_unit)]
+        async fn do_something() {
+            //~^ unused_async_trait_impl
+            ()
+        }
+    }
+
+    impl HasAsyncDefaultMethod for ExplicitUnitReturnSig {
+        #[allow(clippy::unused_unit)]
+        async fn do_something() -> () {
+            //~^ unused_async_trait_impl
+            ()
+        }
+    }
+}
+
+mod issue17772 {
+    struct Inherent;
+
+    impl Inherent {
+        // Inherent methods are `unused_async`'s job, not `unused_async_trait_impl`'s.
+        async fn get(&self) -> u32 {
+            1
+        }
+    }
+}

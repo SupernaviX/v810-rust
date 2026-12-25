@@ -12,13 +12,11 @@ enum B {
 }
 
 #[repr(C, u64)] //~ ERROR conflicting representation hints
-//~^ WARN this was previously accepted
 enum C {
     C,
 }
 
 #[repr(u32, u64)] //~ ERROR conflicting representation hints
-//~^ WARN this was previously accepted
 enum D {
     D,
 }
@@ -79,3 +77,7 @@ static B: U = U { u: 0 };
 static A: S = S(0);
 
 fn main() {}
+
+//@ reference: layout.repr.alignment.constraint-exclusive
+//@ reference: layout.repr.primitive-c
+//@ reference: layout.repr.primitive.constraint

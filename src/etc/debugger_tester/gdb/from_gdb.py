@@ -14,28 +14,38 @@ from ..common import (
     Variable,
 )
 
+try:
+    from gdb.printing import make_visualizer
+except:  # noqa: E722
+    # (Walnut356): The below was true for older versions of gdb I think? In newer versions, this
+    # workaround results in an error during import:
+    #    "pretty-printer already registered: builtin"
+    # so we just try both
 
-# For whatever reason, gdb doesn't export several of the modules it distributes. It adds its own
-# top level module to the search path, but that doesn't let us import the unexported parts inside
-# the `gdb` package. To sidestep that, we can manually invoke Python's import pipeline on the
-# desired file.
-def import_from_path(module_name, file_path) -> ModuleType:
-    spec = importlib.util.spec_from_file_location(module_name, file_path)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[module_name] = module
-    spec.loader.exec_module(module)
-    return module
+    # For whatever reason, gdb doesn't export several of the modules it distributes. It adds its own
+    # top level module to the search path, but that doesn't let us import the unexported parts
+    # inside the `gdb` package. To sidestep that, we can manually invoke Python's import pipeline on
+    # the desired file.
+    def import_from_path(module_name: str, file_path: str) -> ModuleType:
+        spec = importlib.util.spec_from_file_location(module_name, file_path)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[module_name] = module
+        spec.loader.exec_module(module)
+        return module
 
+    # `printing.py` automatically registers `builtin` providers upon import. Reregistering the same
+    # provider throws an exception, so we yoink it out just before the import.
+    gdb.pretty_printers = [p for p in gdb.pretty_printers if p.name != "builtin"]
 
-gdb_printing = import_from_path("gdb_printing", gdb.PYTHONDIR + "/gdb/printing.py")
+    gdb_printing = import_from_path("gdb_printing", gdb.PYTHONDIR + "/gdb/printing.py")
 
-make_visualizer: Callable[[gdb.Value], "gdb._PrettyPrinter"] = (
-    gdb_printing.make_visualizer
-)
-"""If a pretty printer exists that handles this value's type, returns the pretty printer
-instantiated with the given value. If none can be found, returns a "NoOp" pretty printer with the
-same interface as a custom pretty printer.
-"""
+    make_visualizer: Callable[[gdb.Value], "gdb._PrettyPrinter"] = (
+        gdb_printing.make_visualizer
+    )
+    """If a pretty printer exists that handles this value's type, returns the pretty printer
+    instantiated with the given value. If none can be found, returns a "NoOp" pretty printer with
+    the same interface as a custom pretty printer.
+    """
 
 
 # Same trick as from_lldb.TypeClass/from_lldb.BasicType
@@ -96,23 +106,27 @@ def get_type_name(ty: gdb.Type) -> str:
 
 def type_from_gdb(ty: gdb.Type) -> Type:
     return Type(
-        ty.sizeof,
+        size=ty.sizeof,
         # maybe set basic type == is_scalar instead?
-        0,
-        ty.code,
-        [field_from_gdb(f) for f in get_fields(ty)],
-        [arg.name for arg in get_template_args(ty)],
+        type_class=0,
+        basic_type=ty.code,
+        fields=[field_from_gdb(f) for f in get_fields(ty)],
+        generic_params=[arg.name for arg in get_template_args(ty)],
     )
 
 
 def field_from_gdb(field: gdb.Field) -> Field:
-    return Field(field.name, field.type.name, field.bitpos // 8)
+    return Field(
+        name=field.name, type=get_type_name(field.type), offset=field.bitpos // 8
+    )
 
 
 def variable_from_gdb(var: gdb.Value) -> Variable:
     ty = var.type
     ty_name = get_type_name(ty)
 
+    # FIXME: Type Printing API
+    # If we ever start using the Type Printing API, it would be a good idea to exercise it here.
     pretty_type_name = None
 
     for printer in gdb.type_printers:
@@ -160,14 +174,14 @@ def variable_from_gdb(var: gdb.Value) -> Variable:
     children = [child_from_gdb(i, c) for i, c in get_children(visualizer)]
 
     return Variable(
-        ty_name,
-        pretty_type_name,
-        pretty_print,
-        value,
-        synthetic,
-        summary,
-        format,
-        children,
+        type=ty_name,
+        pretty_type_name=pretty_type_name,
+        pretty_print=pretty_print,
+        value=value,
+        synthetic=synthetic,
+        summary=summary,
+        format=format,
+        children=children,
     )
 
 
@@ -177,7 +191,7 @@ def get_children(obj) -> List[Tuple[str, gdb.Value]]:
     if children is None:
         return []
 
-    return children()
+    return list(children())
 
 
 def child_from_gdb(ident: str, child: gdb.Value) -> Child:

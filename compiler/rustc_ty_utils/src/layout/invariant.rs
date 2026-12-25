@@ -1,6 +1,6 @@
 use std::assert_matches;
 
-use rustc_abi::{BackendRepr, FieldsShape, Scalar, Size, TagEncoding, Variants};
+use rustc_abi::{BackendRepr, FieldsShape, Size, TagEncoding, Variants};
 use rustc_middle::ty;
 use rustc_middle::ty::TypeVisitableExt;
 use rustc_middle::ty::layout::{HasTyCtxt, LayoutCx, TyAndLayout};
@@ -16,6 +16,11 @@ pub(super) fn layout_sanity_check<'tcx>(cx: &LayoutCx<'tcx>, layout: &TyAndLayou
     if layout.size.bytes() >= tcx.data_layout.obj_size_bound() {
         bug!("size is too large, in the following layout:\n{layout:#?}");
     }
+
+    if layout.has_trivial_abi() && !layout.is_1zst() {
+        bug!("non-1-ZST with trivial ABI:\n{layout:#?}")
+    }
+
     // FIXME(#124403): Once `repr_c_enums_larger_than_int` is a hard error, we could assert
     // here that a repr(c) enum discriminant is never larger than a c_int.
 
@@ -63,7 +68,7 @@ pub(super) fn layout_sanity_check<'tcx>(cx: &LayoutCx<'tcx>, layout: &TyAndLayou
     }
 
     fn skip_newtypes<'tcx>(cx: &LayoutCx<'tcx>, layout: &TyAndLayout<'tcx>) -> TyAndLayout<'tcx> {
-        match *layout.ty.kind() {
+        match layout.ty.kind() {
             ty::UnsafeBinder(bound_ty) => {
                 let ty = cx.tcx().instantiate_bound_regions_with_erased(bound_ty.into());
                 return skip_newtypes(cx, &TyAndLayout { ty, ..*layout });
@@ -316,45 +321,15 @@ pub(super) fn layout_sanity_check<'tcx>(cx: &LayoutCx<'tcx>, layout: &TyAndLayou
                     );
                 }
             }
-            for variant in variants.iter() {
-                // Variants should have the same or a smaller size as the full thing.
-                if variant.size > layout.size {
-                    bug!(
-                        "Type with size {} bytes has variant with size {} bytes: {layout:#?}",
-                        layout.size.bytes(),
-                        variant.size.bytes(),
-                    )
-                }
-                // Skip empty variants.
-                if variant.size == Size::ZERO || !variant.has_fields() || variant.is_uninhabited() {
-                    // These are never actually accessed anyway, so we can skip the coherence check
-                    // for them. They also fail that check, since they may have
-                    // a different ABI even when the main type is
-                    // `Scalar`/`ScalarPair`. (Note that sometimes, variants with fields have size
-                    // 0, and sometimes, variants without fields have non-0 size.)
-                    continue;
-                }
-                // The top-level ABI and the ABI of the variants should be coherent.
-                let scalar_coherent = |s1: Scalar, s2: Scalar| {
-                    s1.size(cx) == s2.size(cx) && s1.default_align(cx) == s2.default_align(cx)
-                };
-                let abi_coherent = match (layout.backend_repr, variant.backend_repr) {
-                    (BackendRepr::Scalar(s1), BackendRepr::Scalar(s2)) => scalar_coherent(s1, s2),
-                    (
-                        BackendRepr::ScalarPair { a: a1, b: b1, b_offset: b1_offset },
-                        BackendRepr::ScalarPair { a: a2, b: b2, b_offset: b2_offset },
-                    ) => {
-                        scalar_coherent(a1, a2) && scalar_coherent(b1, b2) && b1_offset == b2_offset
-                    }
-                    (BackendRepr::Memory { .. }, _) => true,
-                    _ => false,
-                };
-                if !abi_coherent {
-                    bug!(
-                        "Variant ABI is incompatible with top-level ABI:\nvariant={:#?}\nTop-level: {layout:#?}",
-                        variant
-                    );
-                }
+            if !matches!(
+                layout.backend_repr,
+                BackendRepr::Scalar(_)
+                    | BackendRepr::ScalarPair { .. }
+                    | BackendRepr::Memory { .. }
+            ) {
+                bug!(
+                    "Multi-variant layout with incompatible ABI:\nvariants={variants:#?}\n layout: {layout:#?}"
+                );
             }
         }
     }

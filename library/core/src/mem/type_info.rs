@@ -2,18 +2,87 @@
 //! runtime or const-eval processable way.
 
 use crate::any::TypeId;
-use crate::marker::PointeeSized;
-use crate::ptr::DynMetadata;
+use crate::marker::{DiscriminantKind, PointeeSized};
+use crate::mem::{Alignment, Discriminant};
+use crate::ops::Code;
+use crate::ptr::{DynMetadata, NonNull};
 use crate::{fmt, intrinsics};
+
+/// This function is not called directly instead a pointer to a monomorphized
+/// instance of it is returned by [`TypeId::variant_getter`].
+///
+/// # Errors
+/// It's an ICE to call this with anything not an enum. This is guarded for
+/// by [`TypeId::variant_getter`].
+///
+/// # Safety
+///
+/// See [`TypeId::variant_getter`] on how to safely use this function.
+#[lang = "variant_getter"]
+unsafe fn variant_getter<T>(val: *const ()) -> VariantId
+where
+    <T as DiscriminantKind>::Discriminant: 'static,
+{
+    // SAFETY: up to the caller to uphold, documented in `TypeId::variant_getter`.
+    let v: &T = unsafe { &*val.cast::<T>() };
+    let discriminant = core::mem::discriminant(v);
+    let lookup_table: &'static [<T as DiscriminantKind>::Discriminant] =
+        const { intrinsics::reflection::type_id_variant_lookup_table::<T>() };
+
+    if lookup_table.is_empty() {
+        // for types other then enums the table will be empty
+        return VariantId { base: const { of::<T>() }, variant: 0 };
+    }
+
+    let variant = lookup_table
+        .iter()
+        .position(|d| Discriminant(*d) == discriminant)
+        .expect("table contains all possible discriminants");
+    VariantId { base: const { of::<T>() }, variant }
+}
 
 /// Compile-time type information.
 #[derive(Debug)]
 #[non_exhaustive]
-#[lang = "type_info"]
+#[lang = "type_kind"]
 #[unstable(feature = "type_info", issue = "146922")]
-pub struct Type {
-    /// Per-type information
-    pub kind: TypeKind,
+pub enum TypeKind {
+    /// Tuples.
+    Tuple,
+    /// Arrays.
+    Array,
+    /// Slices.
+    Slice,
+    /// Dynamic Traits.
+    DynTrait,
+    /// Structs.
+    Struct,
+    /// Enums.
+    Enum,
+    /// Unions.
+    Union,
+    /// Primitive boolean type.
+    Bool,
+    /// Primitive character type.
+    Char,
+    /// Primitive signed and unsigned integer type.
+    Int,
+    /// Primitive floating-point type.
+    Float,
+    /// String slice type.
+    Str,
+    /// References.
+    Reference,
+    /// Pointers.
+    Pointer,
+    /// Function pointers.
+    FnPtr,
+    /// Never type.
+    Never,
+    /// FIXME(#146922): add all the common types
+    /// non exhaustive list
+    /// - Type (type alias)
+    Other,
 }
 
 /// Info of a trait implementation, you can retrieve the vtable with [Self::get_vtable]
@@ -36,12 +105,12 @@ impl TypeId {
     #[unstable(feature = "type_info", issue = "146922")]
     #[rustc_const_unstable(feature = "type_info", issue = "146922")]
     #[rustc_comptime]
-    pub fn info(self) -> Type {
+    pub fn info(self) -> TypeKind {
         intrinsics::reflection::type_id_type_of(self)
     }
 }
 
-impl Type {
+impl TypeKind {
     /// Returns the type information of the generic type parameter.
     ///
     /// Note: Unlike `TypeId`s obtained via `TypeId::of`, the `Type`
@@ -69,51 +138,11 @@ pub const fn of<T: ?Sized>() -> TypeId {
     const { intrinsics::reflection::type_id::<T>() }
 }
 
-/// Compile-time type information.
-#[derive(Debug)]
-#[non_exhaustive]
-#[unstable(feature = "type_info", issue = "146922")]
-pub enum TypeKind {
-    /// Tuples.
-    Tuple,
-    /// Arrays.
-    Array,
-    /// Slices.
-    Slice,
-    /// Dynamic Traits.
-    DynTrait(DynTrait),
-    /// Structs.
-    Struct,
-    /// Enums.
-    Enum,
-    /// Unions.
-    Union,
-    /// Primitive boolean type.
-    Bool,
-    /// Primitive character type.
-    Char,
-    /// Primitive signed and unsigned integer type.
-    Int,
-    /// Primitive floating-point type.
-    Float,
-    /// String slice type.
-    Str(Str),
-    /// References.
-    Reference,
-    /// Pointers.
-    Pointer,
-    /// Function pointers.
-    FnPtr,
-    /// FIXME(#146922): add all the common types
-    /// non exhaustive list:
-    /// - Never
-    Other,
-}
-
 /// Compile-time type information about dynamic traits.
 /// FIXME(#146922): Add super traits and generics
 #[derive(Debug)]
 #[non_exhaustive]
+#[lang = "DynTrait"]
 #[unstable(feature = "type_info", issue = "146922")]
 pub struct DynTrait {
     /// The predicates of  a dynamic trait.
@@ -293,6 +322,39 @@ impl TypeId {
         intrinsics::reflection::type_id_element_ty(self)
     }
 
+    /// Given a `TypeId` that represents a dyn trait returns an
+    /// [`DynTrait`]. When called on something else this returns `None`.
+    ///
+    /// # Examples
+    ///
+    ///
+    /// ```
+    /// #![feature(type_info)]
+    /// use std::any::TypeId;
+    /// use std::fmt::Debug;
+    ///
+    /// #[derive(Debug)]
+    /// struct A;
+    ///
+    /// const {
+    ///     let dyn_id = TypeId::of::<dyn Debug + Send>();
+    ///     let predicates = dyn_id.dyn_trait().unwrap().predicates;
+    ///
+    ///     let debug_ty = predicates[0].trait_ty.ty;
+    ///     let send_ty = predicates[1].trait_ty.ty;
+    ///
+    ///     let type_id = TypeId::of::<A>();
+    ///
+    ///     assert!(type_id.trait_info_of_trait_type_id(debug_ty).is_some());
+    ///     assert!(type_id.trait_info_of_trait_type_id(send_ty).is_none());
+    /// }
+    /// ```
+    #[rustc_const_unstable(feature = "type_info", issue = "146922")]
+    #[rustc_comptime]
+    pub fn dyn_trait(self) -> Option<DynTrait> {
+        intrinsics::reflection::type_id_dyn_trait(self)
+    }
+
     /// When called on a `TypeId` representing an array this returns the length of the array in
     /// all other cases this returns zero.
     ///
@@ -328,6 +390,26 @@ impl TypeId {
     #[rustc_comptime]
     pub fn size(self) -> Option<usize> {
         intrinsics::reflection::type_id_size_of(self)
+    }
+
+    /// Returns the alignment of the type represented by this `TypeId`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// #![feature(type_info)]
+    /// use std::any::TypeId;
+    ///
+    /// assert_eq!(const { TypeId::of::<u32>().alignment().as_usize() }, 4);
+    /// assert_eq!(const { TypeId::of::<[u8; 16]>().alignment().as_usize() }, 1);
+    /// ```
+    #[unstable(feature = "type_info", issue = "146922")]
+    #[rustc_const_unstable(feature = "type_info", issue = "146922")]
+    #[rustc_comptime]
+    pub fn alignment(self) -> Alignment {
+        // SAFETY: we're getting an Align from the type system which is always a power of two
+        // already. We don't expect that to ever change.
+        unsafe { Alignment::new_unchecked(intrinsics::reflection::type_id_align_of(self)) }
     }
 
     /// Returns the number of variants of the type represented by this `TypeId`.
@@ -551,12 +633,37 @@ impl TypeId {
     #[rustc_comptime]
     pub fn field(self, variant_index: usize, field_index: usize) -> FieldId {
         FieldId {
-            frt_type_id: intrinsics::reflection::type_id_field_representing_type(
+            frt_type_id: intrinsics::reflection::type_id_field_representing(
                 self,
                 variant_index,
                 field_index,
             ),
         }
+    }
+
+    /// Returns a non empty string when given a `TypeId` which represents a named item such
+    /// as struct, enum or trait. Otherwise returns an empty string.
+    /// ```
+    /// #![feature(type_info)]
+    /// # use std::any::TypeId;
+    ///
+    /// struct Kitty;
+    /// enum Color {}
+    /// trait Cute {}
+    ///
+    /// assert_eq!(const { TypeId::of::<Kitty>().name() },"Kitty");
+    /// assert_eq!(const { TypeId::of::<Vec<Kitty>>().name() },"Vec");
+    /// assert_eq!(const { TypeId::of::<Color>().name() }, "Color");
+    /// assert_eq!(const { TypeId::of::<dyn Cute>().name() }, "Cute");
+    ///
+    /// assert_eq!(const { TypeId::of::<()>().name() }, "");
+    /// assert_eq!(const { TypeId::of::<fn(u8)>().name() }, "");
+    /// ```
+    #[unstable(feature = "type_info", issue = "146922")]
+    #[rustc_const_unstable(feature = "type_info", issue = "146922")]
+    #[rustc_comptime]
+    pub fn name(self) -> &'static str {
+        intrinsics::reflection::type_id_name(self)
     }
 
     /// Returns whether a type is marked with `#[non_exhaustive]`.
@@ -658,18 +765,20 @@ impl TypeId {
     }
 
     /// Given given a `TypeId`, which represents a structure, enum or union returns a list of attributes.
-    /// Only the attributes of the tool `reflection_placeholder` are returned, all other attributes are excluded.
+    /// Only the attributes of tools marked as `reflect` are returned, all other attributes are excluded.
     /// The attributes are in a string representation.
     ///
     /// ```
     /// #![feature(type_info)]
+    /// #![feature(register_tool)]
+    /// #![register_tool(foo(reflect))]
     /// # use std::any::TypeId;
     ///
-    /// #[reflection_placeholder::a(1, false)]
-    /// #[reflection_placeholder::foo=123]
+    /// #[foo::a(1, false)]
+    /// #[foo::bar=123]
     /// struct A;
     ///
-    /// assert_eq!(const { TypeId::of::<A>().reflected_attrs() }, ["#[reflection_placeholder::a(1, false)]", "#[reflection_placeholder::foo = 123]"]);
+    /// assert_eq!(const { TypeId::of::<A>().reflected_attrs() }, ["#[foo::a(1, false)]", "#[foo::bar = 123]"]);
     /// ```
     #[unstable(feature = "type_info", issue = "146922")]
     #[rustc_const_unstable(feature = "type_info", issue = "146922")]
@@ -677,12 +786,229 @@ impl TypeId {
     pub fn reflected_attrs(self) -> &'static [&'static str] {
         intrinsics::reflection::type_id_reflected_attrs(self)
     }
+
+    /// Returns the raw documentation attributes when given a `TypeId` which represents a structure, enumeration or union.
+    /// ```
+    /// #![feature(type_info)]
+    /// # use std::any::TypeId;
+    ///
+    /// #[doc = "first"]
+    /// /** second
+    /// *  third
+    /// */
+    /// struct A;
+    ///
+    /// assert_eq!(const { TypeId::of::<A>().docs() }, ["first", " second\n*  third\n"]);
+    /// ```
+    #[unstable(feature = "type_info", issue = "146922")]
+    #[rustc_const_unstable(feature = "type_info", issue = "146922")]
+    #[rustc_comptime]
+    pub fn docs(self) -> &'static [&'static str] {
+        intrinsics::reflection::type_id_docs(self)
+    }
+
+    /// Returns a function pointer of type `P` to the function item type `TypeId` represents. Returns `None` if `TypeId` is
+    /// not a function item or if `P` does not match the function's pointer type.
+    ///
+    /// Note: Querying function pointers with early bound variables is currently not supported and will return `None`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// #![feature(type_info)]
+    /// # use std::any::TypeId;
+    ///
+    /// struct Bar;
+    /// impl Bar {
+    ///     fn add_one(x: i32) -> i32 { x + 1 }
+    /// }
+    ///
+    /// let ptr = const {
+    ///     let fn_ty = TypeId::of::<Bar>().get_impl_fn_ty("add_one").unwrap();
+    ///     fn_ty.fn_def_to_fn_ptr::<fn(i32) -> i32>().unwrap()
+    /// };
+    /// assert_eq!(ptr(41), 42);
+    /// ```
+    ///
+    #[unstable(feature = "type_info", issue = "146922")]
+    #[rustc_const_unstable(feature = "type_info", issue = "146922")]
+    #[rustc_comptime]
+    pub fn fn_def_to_fn_ptr<P>(self) -> Option<P> {
+        intrinsics::reflection::type_id_fn_def_to_fn_ptr::<P>(self)
+    }
+
+    /// Returns a `NonNull<Code>` to the function type `TypeId` represents. Returns `None` if `TypeId` is not a function item.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// #![feature(type_info)]
+    /// #![feature(fn_static)]
+    /// # use std::any::TypeId;
+    /// # use std::ops::{Code, FnPtr};
+    /// # use std::ptr::NonNull;
+    ///
+    /// struct Bar;
+    /// impl Bar {
+    ///     fn add_one(x: i32) -> i32 {
+    ///         x + 1
+    ///     }
+    /// }
+    ///
+    /// let add_one_ptr: NonNull<Code> = const {
+    ///     let fn_ty = TypeId::of::<Bar>().get_impl_fn_ty("add_one").unwrap();
+    ///     fn_ty.fn_def_to_code().unwrap()
+    /// };
+    ///
+    /// type AddOneFn = fn(i32) -> i32;
+    ///
+    /// let add_one = unsafe { <fn(i32) -> i32>::from_ptr(add_one_ptr) };
+    /// assert!(add_one(66) == 67);
+    /// ```
+    #[unstable(feature = "type_info", issue = "146922")]
+    #[rustc_const_unstable(feature = "type_info", issue = "146922")]
+    #[rustc_comptime]
+    pub fn fn_def_to_code(self) -> Option<NonNull<Code>> {
+        intrinsics::reflection::type_id_fn_def_to_code(self)
+    }
+
+    /// Returns the `TypeId` of a non generic function item type of an inherently associated function named `name` on the struct, enum or union that
+    /// `TypeId` represents. Returns `None` if no such inherent function exists, or if `self` does not represent a struct, enum or union.
+    ///
+    /// Note: Querying such a function item declared in an `impl` block generic over a lifetime currently is not supported and will return `None`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// #![feature(type_info, const_cmp, const_trait_impl)]
+    /// # use std::any::TypeId;
+    /// # const fn type_id_of_val<T: 'static>(_: &T) -> TypeId { TypeId::of::<T>() }
+    ///
+    /// struct Bar;
+    /// impl Bar {
+    ///     fn one() -> i32 { 1 }
+    /// }
+    ///
+    /// const {
+    ///     let fn_ty = TypeId::of::<Bar>().get_impl_fn_ty("one").unwrap();
+    ///     assert!(fn_ty == type_id_of_val(&Bar::one));
+    /// };
+    /// ```
+    ///
+    #[unstable(feature = "type_info", issue = "146922")]
+    #[rustc_const_unstable(feature = "type_info", issue = "146922")]
+    #[rustc_comptime]
+    pub fn get_impl_fn_ty(self, name: &'static str) -> Option<Self> {
+        intrinsics::reflection::type_id_get_impl_fn_ty(self, name)
+    }
+
+    /// Returns the `TypeId` and raw data pointer to the value of an inhernelty associated constant named `name` on the struct, enum or union that
+    /// `TypeId` represents. Returns `None` if no such inherent constant exists, or if `self` does not represent a struct, enum or union.
+    ///
+    /// The returned `*const ()` pointer points to the constant's value and can be cast to the type of `TypeId`.
+    ///
+    /// Note: Querying such a constant item declared in an `impl` block generic over a lifetime currently is not supported and will return `None`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// #![feature(type_info, const_cmp, const_trait_impl)]
+    /// # use std::any::TypeId;
+    ///
+    /// struct Bar;
+    /// impl Bar {
+    ///     const ANSWER: i32 = 42;
+    /// }
+    ///
+    /// const {
+    ///     let (ty, ptr) = TypeId::of::<Bar>().get_impl_const("ANSWER").unwrap();
+    ///     assert!(ty == TypeId::of::<i32>());
+    ///     assert!(unsafe { *(ptr as *const i32) } == 42);
+    /// };
+    /// ```
+    ///
+    #[unstable(feature = "type_info", issue = "146922")]
+    #[rustc_const_unstable(feature = "type_info", issue = "146922")]
+    #[rustc_comptime]
+    pub fn get_impl_const(self, name: &'static str) -> Option<(Self, *const ())> {
+        intrinsics::reflection::type_id_get_impl_const(self, name)
+    }
+
+    /// When called on a `TypeId` representing some enum `T` this returns a function pointer
+    /// which can be used to get the `VariantId` of an instance of `T` at runtime.
+    ///
+    /// When given a `TypeId` for something which does not represent an enum the returned
+    /// function can still be called. It will then return the same as
+    /// [`TypeId::variant(0)`](TypeId::variant).
+    ///
+    /// We recommend checking the [`VariantId`] you get from the returned function corresponds to
+    /// the type you expect by checking its `TypeId`.
+    ///
+    /// # Safety
+    ///
+    /// While calling this function is completely safe the returned function pointer
+    /// must only be provided a pointer which may be converted to a reference to `T`.
+    /// See [pointer-to-reference-conversion](https://doc.rust-lang.org/stable/std/ptr/index.html#pointer-to-reference-conversion) for the requirements.
+    ///
+    /// Providing the returned function with anything else is undefined behavior.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # #![feature(const_trait_impl)]
+    /// # #![feature(const_heap)]
+    /// # #![feature(type_info)]
+    /// use std::any::TypeId;
+    /// enum Kitty {
+    ///     Sleepy,
+    ///     Playful,
+    ///     Cuddly,
+    /// }
+
+    /// let names = const {
+    ///     let type_id = TypeId::of::<Kitty>();
+    ///     let mut names = Vec::new();
+
+    ///     while names.len() < type_id.variants() {
+    ///         let variant_id = type_id.variant(names.len());
+    ///         names.push((variant_id, variant_id.name()));
+    ///     }
+    ///     names.const_make_global()
+    /// };
+    /// let variant_getter = const { TypeId::of::<Kitty>().variant_getter() };
+
+    /// let kitty = Kitty::Playful;
+    /// // Normally when using the getter you are manually offsetting pointers and you have no type.
+    /// // We'll pretend here for brevity.
+    /// let kitty_ptr = &kitty as *const Kitty;
+    /// let kitty_ptr = kitty_ptr.cast::<()>();
+
+    /// let variant_id = unsafe { variant_getter(kitty_ptr) };
+    /// debug_assert_eq!(variant_id.type_id(), const { TypeId::of::<Kitty>() });
+    ///
+    /// let kitty_is_feeling = names
+    ///     .iter()
+    ///     .find(|(id, _)| *id == variant_id)
+    ///     .map(|(_, variant_name)| *variant_name)
+    ///     .expect("We have a list of steps for each VariantId")
+    ///     .to_lowercase();
+
+    /// assert_eq!(kitty_is_feeling, "playful");
+    /// ```
+    ///
+    #[unstable(feature = "type_info", issue = "146922")]
+    #[rustc_const_unstable(feature = "type_info", issue = "146922")]
+    #[rustc_comptime]
+    pub fn variant_getter(self) -> unsafe fn(*const ()) -> VariantId {
+        intrinsics::reflection::type_id_variant_getter(self)
+    }
 }
 
 /// Variant representing type ID. Representing a variant of an enum.
 #[derive(Copy, PartialOrd, Ord, Hash)]
 #[derive_const(Clone, PartialEq, Eq)]
 #[unstable(feature = "type_info", issue = "146922")]
+#[lang = "VariantId"]
 pub struct VariantId {
     base: TypeId,
     variant: usize,
@@ -719,6 +1045,28 @@ impl VariantId {
         intrinsics::reflection::type_id_variant_name(self.base, self.variant)
     }
 
+    /// Returns the raw documentation attributes when given a `VariantId`.
+    /// ```
+    /// #![feature(type_info)]
+    /// # use std::any::TypeId;
+    ///
+    /// enum A {
+    ///     #[doc = "first"]
+    ///     /** second
+    ///      * third*/
+    ///     B,
+    ///     C,
+    /// }
+    ///
+    /// assert_eq!(const { TypeId::of::<A>().variant(0).docs() }, ["first", " second\n     * third"]);
+    /// ```
+    #[unstable(feature = "type_info", issue = "146922")]
+    #[rustc_const_unstable(feature = "type_info", issue = "146922")]
+    #[rustc_comptime]
+    pub fn docs(self) -> &'static [&'static str] {
+        intrinsics::reflection::type_id_variant_docs(self.base, self.variant)
+    }
+
     /// Returns whether this variant is marked with `#[non_exhaustive]`.
     #[unstable(feature = "type_info", issue = "146922")]
     #[rustc_const_unstable(feature = "type_info", issue = "146922")]
@@ -728,27 +1076,53 @@ impl VariantId {
     }
 
     /// Given given a `VariantId` returns a list of attributes.
-    /// Only the attributes of the tool `reflection_placeholder` are returned, all other attributes are excluded.
+    /// Only the attributes of tools marked as `reflect` are returned, all other attributes are excluded.
     /// The attributes are in a string representation.
     ///
     /// ```
     /// #![feature(type_info)]
+    /// #![feature(register_tool)]
+    /// #![register_tool(foo(reflect))]
     /// # use std::any::TypeId;
     ///
     /// enum A {
-    ///     #[reflection_placeholder::a(1, false)]
-    ///     #[reflection_placeholder::foo=123]
+    ///     #[foo::a(1, false)]
+    ///     #[foo::bar=123]
     ///     VarA,
     ///     VarB,
     /// }
     ///
-    /// assert_eq!(const { TypeId::of::<A>().variant(0).reflected_attrs() }, &["#[reflection_placeholder::a(1, false)]", "#[reflection_placeholder::foo = 123]"]);
+    /// assert_eq!(const { TypeId::of::<A>().variant(0).reflected_attrs() }, &["#[foo::a(1, false)]", "#[foo::bar = 123]"]);
     /// ```
     #[unstable(feature = "type_info", issue = "146922")]
     #[rustc_const_unstable(feature = "type_info", issue = "146922")]
     #[rustc_comptime]
     pub fn reflected_attrs(self) -> &'static [&'static str] {
         intrinsics::reflection::type_id_variant_reflected_attrs(self.base, self.variant)
+    }
+
+    /// Returns the [`TypeId`] of the type this `VariantId` is a variant of.
+    ///
+    /// # Example
+    /// ```
+    /// #![feature(type_info)]
+    /// use std::any::TypeId;
+    ///
+    /// enum Enum {
+    ///     Unit,
+    ///     Tuple(bool),
+    ///     Struct { a: bool },
+    /// }
+    /// let variant = const { TypeId::of::<Enum>().variant(1) };
+    /// assert_eq!(
+    ///     variant.type_id(),
+    ///     const { TypeId::of::<Enum>() }
+    /// );
+    /// ```
+    #[unstable(feature = "type_info", issue = "146922")]
+    #[rustc_const_unstable(feature = "type_info", issue = "146922")]
+    pub const fn type_id(&self) -> TypeId {
+        self.base
     }
 }
 
@@ -787,7 +1161,7 @@ impl FieldId {
     #[rustc_const_unstable(feature = "type_info", issue = "146922")]
     #[rustc_comptime]
     pub fn type_id(self) -> TypeId {
-        intrinsics::field_representing_type_actual_type_id(self.frt_type_id)
+        intrinsics::reflection::type_id_field_representing_outer_type_id(self.frt_type_id)
     }
 
     /// Returns the name of the field.
@@ -809,8 +1183,29 @@ impl FieldId {
     #[rustc_const_unstable(feature = "type_info", issue = "146922")]
     #[rustc_comptime]
     pub fn name(self) -> &'static str {
-        intrinsics::field_representing_type_name(self.frt_type_id)
+        intrinsics::reflection::type_id_name(self.frt_type_id)
     }
+
+    /// Returns the raw documentation attributes when given a `FieldId`.
+    /// ```
+    /// #![feature(type_info)]
+    /// # use std::any::TypeId;
+    ///
+    /// struct A {
+    ///     #[doc = "first"]
+    ///     /// second
+    ///     first: u8,
+    /// }
+    ///
+    /// assert_eq!(const { TypeId::of::<A>().field(0, 0).docs() }, ["first", " second"]);
+    /// ```
+    #[unstable(feature = "type_info", issue = "146922")]
+    #[rustc_const_unstable(feature = "type_info", issue = "146922")]
+    #[rustc_comptime]
+    pub fn docs(self) -> &'static [&'static str] {
+        intrinsics::reflection::type_id_docs(self.frt_type_id)
+    }
+
     /// Returns the offset of the field wrt to its containing type.
     ///
     /// ```
@@ -831,24 +1226,26 @@ impl FieldId {
     #[rustc_const_unstable(feature = "type_info", issue = "146922")]
     #[rustc_comptime]
     pub fn offset(self) -> usize {
-        intrinsics::field_representing_type_offset(self.frt_type_id)
+        intrinsics::reflection::type_id_field_representing_field_offset(self.frt_type_id)
     }
 
     /// Given given a `FieldId` returns a list of attributes.
-    /// Only the attributes of the tool `reflection_placeholder` are returned, all other attributes are excluded.
+    /// Only the attributes of tools marked as `reflect` are returned, all other attributes are excluded.
     /// The attributes are in a string representation.
     ///
     /// ```
     /// #![feature(type_info)]
+    /// #![feature(register_tool)]
+    /// #![register_tool(foo(reflect))]
     /// # use std::any::TypeId;
     ///
     /// struct A {
-    ///     #[reflection_placeholder::a(1, false)]
-    ///     #[reflection_placeholder::foo=123]
+    ///     #[foo::a(1, false)]
+    ///     #[foo::bar=123]
     ///     first: u8,
     /// }
     ///
-    /// assert_eq!(const { TypeId::of::<A>().field(0, 0).reflected_attrs() }, &["#[reflection_placeholder::a(1, false)]", "#[reflection_placeholder::foo = 123]"]);
+    /// assert_eq!(const { TypeId::of::<A>().field(0, 0).reflected_attrs() }, &["#[foo::a(1, false)]", "#[foo::bar = 123]"]);
     /// ```
     #[unstable(feature = "type_info", issue = "146922")]
     #[rustc_const_unstable(feature = "type_info", issue = "146922")]

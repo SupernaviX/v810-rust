@@ -352,8 +352,8 @@ before emitting it by calling the [`emit`] method.
 
 [spanerr]: https://doc.rust-lang.org/nightly/nightly-rustc/rustc_errors/struct.DiagCtxt.html#method.span_err
 [strspanerr]: https://doc.rust-lang.org/nightly/nightly-rustc/rustc_errors/struct.DiagCtxt.html#method.struct_span_err
-[`emit`]: https://doc.rust-lang.org/nightly/nightly-rustc/rustc_errors/struct.Diag.html#method.emit
-[cancel]: https://doc.rust-lang.org/nightly/nightly-rustc/rustc_errors/struct.Diag.html#method.cancel
+[`emit`]: https://doc.rust-lang.org/nightly/nightly-rustc/rustc_errors/diagnostic/struct.Diag.html#method.emit
+[cancel]: https://doc.rust-lang.org/nightly/nightly-rustc/rustc_errors/diagnostic/struct.Diag.html#method.cancel
 
 ```rust,ignore
 // Get a `Diag`. This does _not_ emit an error yet.
@@ -412,7 +412,7 @@ some heuristics for verbosity are met)
 suggestion is obvious from the text, but we still want to let tools to apply them)
 - not shown (used for _very_ obvious cases, but we still want to allow tools to apply them)
 
-[span_suggestion]: https://doc.rust-lang.org/nightly/nightly-rustc/rustc_errors/struct.Diag.html#method.span_suggestion
+[span_suggestion]: https://doc.rust-lang.org/nightly/nightly-rustc/rustc_errors/diagnostic/struct.Diag.html#method.span_suggestion
 
 For example, to make our `qux` suggestion machine-applicable, we would do:
 
@@ -610,7 +610,7 @@ declare_lint! {
     Warn,
 
     // This string is the lint description
-    "suggest using `loop { }` instead of `while true { }`"
+    "suggest using `loop { }` instead of `while true { }`",
 }
 
 // This declares a struct and a lint pass, providing a list of associated lints. The
@@ -675,7 +675,7 @@ declare_lint! {
     pub ANONYMOUS_PARAMETERS,
     Allow,
     "detects anonymous parameters",
-    Edition::Edition2018 => Warn,
+    @edition Edition2018 => Warn,
 }
 ```
 
@@ -694,7 +694,7 @@ declare_lint! {
     pub SOME_LINT_NAME,
     Warn,
     "a new and useful, but feature gated lint",
-    @feature_gate = sym::feature_name;
+    @feature_gate = feature_name,
 }
 ```
 
@@ -725,15 +725,12 @@ declare_lint! {
     pub ANONYMOUS_PARAMETERS,
     Allow,
     "detects anonymous parameters",
-    @future_incompatible = FutureIncompatibleInfo {
-        reason: fcw!(EditionError 2018 "slug-of-edition-guide-page")
-    };
+    @future_incompatible = edition_error(Edition2018, "slug-of-edition-guide-page"),
 }
 ```
 
-Notice the `reason` field which describes why the future incompatible change is happening.
-This will change the diagnostic message the user receives as well as determine which
-lint groups the lint is added to.
+Notice the use of `edition_error` helper which sets the `reason` field of `FutureIncompatibleInfo`, which describes why the future incompatible change is happening.
+This will change the diagnostic message the user receives as well as determine which lint groups the lint is added to.
 In the example above, the lint is an "edition lint" (since its "reason" is `EditionError`),
 signifying to the user that the use of anonymous
 parameters will no longer compile in Rust 2018 and beyond.
@@ -860,7 +857,7 @@ The JSON emitter defines [its own `Diagnostic`
 struct](https://doc.rust-lang.org/nightly/nightly-rustc/rustc_errors/json/struct.Diagnostic.html)
 (and sub-structs) for the JSON serialization.
 Don't confuse this with
-[`errors::Diag`](https://doc.rust-lang.org/nightly/nightly-rustc/rustc_errors/struct.Diag.html)!
+[`errors::Diag`](https://doc.rust-lang.org/nightly/nightly-rustc/rustc_errors/diagnostic/struct.Diag.html)!
 
 ## Diagnostic attributes
 
@@ -879,4 +876,4 @@ If possible, consider improving or implementing such an attribute rather than ad
 reporting code.
 
 [`rustc_on_unimplemented`]: https://doc.rust-lang.org/nightly/nightly-rustc/rustc_attr_ir/attribute.rustc_on_unimplemented.html
-[diag]: https://doc.rust-lang.org/nightly/nightly-rustc/rustc_errors/struct.Diag.html
+[diag]: https://doc.rust-lang.org/nightly/nightly-rustc/rustc_errors/diagnostic/struct.Diag.html

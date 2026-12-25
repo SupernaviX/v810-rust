@@ -50,20 +50,12 @@ error: layout_of(E) = Layout {
                tag_field: 0,
                variants: [
                    VariantLayout {
-                       size: Size(4 bytes),
-                       backend_repr: Memory {
-                           sized: true,
-                       },
                        field_offsets: [],
                        fields_in_memory_order: [],
                        largest_niche: None,
                        uninhabited: false,
                    },
                    VariantLayout {
-                       size: Size(12 bytes),
-                       backend_repr: Memory {
-                           sized: true,
-                       },
                        field_offsets: [
                            Size(4 bytes),
                            Size(4 bytes),
@@ -81,7 +73,7 @@ error: layout_of(E) = Layout {
            },
            max_repr_align: None,
            unadjusted_abi_align: Align(4 bytes),
-           repr_c: false,
+           trivial_abi: false,
            randomization_seed: $SEED,
        }
   --> $DIR/debug.rs:7:1
@@ -116,7 +108,7 @@ error: layout_of(S) = Layout {
            },
            max_repr_align: None,
            unadjusted_abi_align: Align(4 bytes),
-           repr_c: false,
+           trivial_abi: false,
            randomization_seed: $SEED,
        }
   --> $DIR/debug.rs:10:1
@@ -140,7 +132,7 @@ error: layout_of(U) = Layout {
            },
            max_repr_align: None,
            unadjusted_abi_align: Align(4 bytes),
-           repr_c: false,
+           trivial_abi: false,
            randomization_seed: $SEED,
        }
   --> $DIR/debug.rs:13:1
@@ -178,12 +170,6 @@ error: layout_of(Result<i32, i32>) = Layout {
                tag_field: 0,
                variants: [
                    VariantLayout {
-                       size: Size(8 bytes),
-                       backend_repr: ScalarPair {
-                           a: u32 is 0..=1,
-                           b: i32 is ..,
-                           b_offset: Size(4 bytes),
-                       },
                        field_offsets: [
                            Size(4 bytes),
                        ],
@@ -194,12 +180,6 @@ error: layout_of(Result<i32, i32>) = Layout {
                        uninhabited: false,
                    },
                    VariantLayout {
-                       size: Size(8 bytes),
-                       backend_repr: ScalarPair {
-                           a: u32 is 0..=1,
-                           b: i32 is ..,
-                           b_offset: Size(4 bytes),
-                       },
                        field_offsets: [
                            Size(4 bytes),
                        ],
@@ -213,7 +193,7 @@ error: layout_of(Result<i32, i32>) = Layout {
            },
            max_repr_align: None,
            unadjusted_abi_align: Align(4 bytes),
-           repr_c: false,
+           trivial_abi: false,
            randomization_seed: $SEED,
        }
   --> $DIR/debug.rs:16:1
@@ -235,7 +215,7 @@ error: layout_of(i32) = Layout {
            },
            max_repr_align: None,
            unadjusted_abi_align: Align(4 bytes),
-           repr_c: false,
+           trivial_abi: false,
            randomization_seed: $SEED,
        }
   --> $DIR/debug.rs:19:1
@@ -259,7 +239,7 @@ error: layout_of(V) = Layout {
            },
            max_repr_align: None,
            unadjusted_abi_align: Align(2 bytes),
-           repr_c: false,
+           trivial_abi: false,
            randomization_seed: $SEED,
        }
   --> $DIR/debug.rs:26:1
@@ -283,7 +263,7 @@ error: layout_of(W) = Layout {
            },
            max_repr_align: None,
            unadjusted_abi_align: Align(2 bytes),
-           repr_c: false,
+           trivial_abi: false,
            randomization_seed: $SEED,
        }
   --> $DIR/debug.rs:32:1
@@ -307,7 +287,7 @@ error: layout_of(Y) = Layout {
            },
            max_repr_align: None,
            unadjusted_abi_align: Align(2 bytes),
-           repr_c: false,
+           trivial_abi: false,
            randomization_seed: $SEED,
        }
   --> $DIR/debug.rs:38:1
@@ -331,7 +311,7 @@ error: layout_of(P1) = Layout {
            },
            max_repr_align: None,
            unadjusted_abi_align: Align(1 bytes),
-           repr_c: false,
+           trivial_abi: false,
            randomization_seed: $SEED,
        }
   --> $DIR/debug.rs:45:1
@@ -355,7 +335,7 @@ error: layout_of(P2) = Layout {
            },
            max_repr_align: None,
            unadjusted_abi_align: Align(1 bytes),
-           repr_c: false,
+           trivial_abi: false,
            randomization_seed: $SEED,
        }
   --> $DIR/debug.rs:49:1
@@ -379,7 +359,7 @@ error: layout_of(P3) = Layout {
            },
            max_repr_align: None,
            unadjusted_abi_align: Align(1 bytes),
-           repr_c: false,
+           trivial_abi: false,
            randomization_seed: $SEED,
        }
   --> $DIR/debug.rs:57:1
@@ -403,7 +383,7 @@ error: layout_of(P4) = Layout {
            },
            max_repr_align: None,
            unadjusted_abi_align: Align(1 bytes),
-           repr_c: false,
+           trivial_abi: false,
            randomization_seed: $SEED,
        }
   --> $DIR/debug.rs:61:1
@@ -427,7 +407,7 @@ error: layout_of(P5) = Layout {
            },
            max_repr_align: None,
            unadjusted_abi_align: Align(1 bytes),
-           repr_c: false,
+           trivial_abi: false,
            randomization_seed: $SEED,
        }
   --> $DIR/debug.rs:65:1
@@ -451,7 +431,7 @@ error: layout_of(MaybeUninit<u8>) = Layout {
            },
            max_repr_align: None,
            unadjusted_abi_align: Align(1 bytes),
-           repr_c: false,
+           trivial_abi: false,
            randomization_seed: $SEED,
        }
   --> $DIR/debug.rs:68:1
@@ -512,20 +492,12 @@ error: layout_of(Option<bool>) = Layout {
                tag_field: 0,
                variants: [
                    VariantLayout {
-                       size: Size(0 bytes),
-                       backend_repr: Memory {
-                           sized: true,
-                       },
                        field_offsets: [],
                        fields_in_memory_order: [],
                        largest_niche: None,
                        uninhabited: false,
                    },
                    VariantLayout {
-                       size: Size(1 bytes),
-                       backend_repr: Scalar(
-                           u8 is 0..=1,
-                       ),
                        field_offsets: [
                            Size(0 bytes),
                        ],
@@ -535,7 +507,7 @@ error: layout_of(Option<bool>) = Layout {
                        largest_niche: Some(
                            Niche {
                                offset: Size(0 bytes),
-                               value: u8,
+                               value: bool,
                                valid_range: 0..=1,
                            },
                        ),
@@ -545,7 +517,7 @@ error: layout_of(Option<bool>) = Layout {
            },
            max_repr_align: None,
            unadjusted_abi_align: Align(1 bytes),
-           repr_c: false,
+           trivial_abi: false,
            randomization_seed: $SEED,
        }
   --> $DIR/debug.rs:92:1
@@ -585,20 +557,12 @@ error: layout_of(Option<char>) = Layout {
                tag_field: 0,
                variants: [
                    VariantLayout {
-                       size: Size(0 bytes),
-                       backend_repr: Memory {
-                           sized: true,
-                       },
                        field_offsets: [],
                        fields_in_memory_order: [],
                        largest_niche: None,
                        uninhabited: false,
                    },
                    VariantLayout {
-                       size: Size(4 bytes),
-                       backend_repr: Scalar(
-                           u32 is 0..=1114111,
-                       ),
                        field_offsets: [
                            Size(0 bytes),
                        ],
@@ -618,7 +582,7 @@ error: layout_of(Option<char>) = Layout {
            },
            max_repr_align: None,
            unadjusted_abi_align: Align(4 bytes),
-           repr_c: false,
+           trivial_abi: false,
            randomization_seed: $SEED,
        }
   --> $DIR/debug.rs:95:1

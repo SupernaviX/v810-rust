@@ -1,5 +1,7 @@
-use rustc_ast::ast::{AttrStyle, LitKind, MetaItemLit};
-use rustc_attr_ir::target::{AstTarget, ConstTypeAstTarget, Target};
+use rustc_ast::ast::{
+    AngleBracketedArg, AttrStyle, GenericArg, GenericArgs, LitKind, MetaItemLit, Path, Ty, TyKind,
+};
+use rustc_attr_ir::target::{AssocCtxt, AstTarget, ConstTypeAstTarget, MethodKind, Target};
 use rustc_attr_ir::{
     AttributeKind, CfgEntry, CfgHideShow, DocAttribute, DocCfgHideShow, DocCfgHideShowValue,
     DocInline, HideOrShow, NotableTraitColor,
@@ -10,25 +12,28 @@ use rustc_feature::AttributeStability;
 use rustc_lint_defs::builtin::{INVALID_DOC_ATTRIBUTES, UNUSED_ATTRIBUTES};
 use rustc_span::{Span, Symbol, edition, kw, sym};
 
-use super::prelude::{ALL_TARGETS, AllowedTargets};
+use super::prelude::AllowedTargets;
 use super::{AcceptMapping, AttributeParser, template};
+use crate::DuplicateAttribute;
+use crate::attributes::doc_comment::DOC_TARGETS;
 use crate::context::{AcceptContext, FinalizeContext};
 use crate::diagnostics::{
     DocAliasBadChar, DocAliasDuplicated, DocAliasEmpty, DocAliasMalformed, DocAliasStartEnd,
-    DocAttrNotCrateLevel, DocAttrNotParameters, DocAttrNotTraitLevel, DocAttributeNotAttribute,
+    DocAttrNotCrateLevel, DocAttrNotTraitLevel, DocAttributeNotAttribute,
     DocAutoCfgExpectsHideOrShow, DocAutoCfgHideShowExpectsList,
     DocAutoCfgHideShowNoIdentBeforeValues, DocAutoCfgHideShowUnexpectedItem,
     DocAutoCfgHideShowUnexpectedItemAfterValues, DocAutoCfgHideShowValuesMix,
-    DocAutoCfgWrongLiteral, DocInlineConflict, DocInlineOnlyUse, DocKeywordAttributeNotAnonConst,
-    DocKeywordNotKeyword, DocTestLiteral, DocTestTakesList, DocTestUnknown, DocUnknownAny,
-    DocUnknownInclude, DocUnknownPasses, DocUnknownPlugins, DocUnknownSpotlight,
-    DuplicateNotableTraitColor, ExpectedNameValue, ExpectedNoArgs, IllFormedAttributeInput,
-    InvalidNotableTraitAttr, InvalidNotableTraitColor, MalformedDoc, UnusedDuplicate,
+    DocAutoCfgWrongLiteral, DocFakeVariadicNotValid, DocFakeVariadicOnlyImpl, DocInlineConflict,
+    DocInlineOnlyUse, DocKeywordAttributeNotAnonConst, DocKeywordNotKeyword,
+    DocMaskedNotExternCrateSelf, DocMaskedOnlyExternCrate, DocTestLiteral, DocTestTakesList,
+    DocTestUnknown, DocUnknownAny, DocUnknownInclude, DocUnknownPasses, DocUnknownPlugins,
+    DocUnknownSpotlight, DuplicateNotableTraitColor, ExpectedNameValue, ExpectedNoArgs,
+    IllFormedAttributeInput, InvalidNotableTraitAttr, InvalidNotableTraitColor, MalformedDoc,
 };
 use crate::parser::{
     ArgParser, MetaItemListParser, MetaItemOrLitParser, MetaItemParser, OwnedPathParser,
 };
-use crate::target_checking::Policy::{Allow, AllowSilent};
+use crate::target_checking::Policy::{Allow, Warn};
 
 fn check_keyword(cx: &mut AcceptContext<'_, '_>, keyword: Symbol, span: Span) -> bool {
     // FIXME: Once rustdoc can handle URL conflicts on case insensitive file systems, we
@@ -64,6 +69,65 @@ fn check_attr_not_crate_level(
         return false;
     }
     true
+}
+
+fn check_doc_masked(cx: &mut AcceptContext<'_, '_>, span: Span) {
+    let i_span = cx.target_span;
+    if cx.shared.target != Target::ExternCrate {
+        cx.emit_lint(
+            INVALID_DOC_ATTRIBUTES,
+            DocMaskedOnlyExternCrate { attr_span: span, item_span: i_span },
+            span,
+        );
+        return;
+    }
+
+    if matches!(cx.ast_target, AstTarget::ExternCrate(Some(kw::SelfLower), _)) {
+        cx.emit_lint(
+            INVALID_DOC_ATTRIBUTES,
+            DocMaskedNotExternCrateSelf { attr_span: span, item_span: i_span },
+            span,
+        );
+    }
+}
+
+fn check_fake_variadic(cx: &mut AcceptContext<'_, '_>, span: Span) {
+    let AstTarget::Impl(impl_) = cx.ast_target else {
+        cx.emit_err(DocFakeVariadicOnlyImpl { span });
+        return;
+    };
+    let is_valid = doc_fake_variadic_is_allowed_self_ty(&impl_.self_ty)
+        || impl_
+            .of_trait
+            .as_ref()
+            .and_then(|of_trait| single_type_arg(&of_trait.trait_ref.path))
+            .is_some_and(|ty| matches!(&ty.kind, TyKind::Tup(tys) if tys.len() == 1));
+    if !is_valid {
+        cx.emit_err(DocFakeVariadicNotValid { span });
+    }
+}
+
+fn doc_fake_variadic_is_allowed_self_ty(self_ty: &Ty) -> bool {
+    match &self_ty.kind {
+        TyKind::Tup(tys) => tys.len() == 1,
+        TyKind::FnPtr(fn_ptr_ty) => fn_ptr_ty.decl.inputs.len() == 1,
+        TyKind::Path(_, path) => {
+            single_type_arg(path).is_some_and(doc_fake_variadic_is_allowed_self_ty)
+        }
+        _ => false,
+    }
+}
+
+/// Returns the only generic argument of the last segment of `path` if it is a type, e.g. `T` in
+/// `Wrapper<T>`.
+fn single_type_arg(path: &Path) -> Option<&Ty> {
+    let Some(GenericArgs::AngleBracketed(args)) = path.segments.last()?.args.as_deref() else {
+        return None;
+    };
+    match &args.args[..] {
+        [AngleBracketedArg::Arg(GenericArg::Type(ty))] => Some(ty),
+        _ => None,
+    }
 }
 
 // FIXME: To be removed once merged and replace with `cx.expected_name_value(span, _name)`.
@@ -278,19 +342,18 @@ impl DocParser {
                     let unused_span = path.span();
                     cx.emit_lint(
                         INVALID_DOC_ATTRIBUTES,
-                        UnusedDuplicate { this: unused_span, other: used_span, warning: true },
+                        DuplicateAttribute {
+                            this: unused_span,
+                            other: used_span,
+                            name: sym::no_crate_inject,
+                            warning: true,
+                        },
                         unused_span,
                     );
                     return;
                 }
 
-                cx.check_target(
-                    sym::no_crate_inject.as_str(),
-                    &AllowedTargets::AllowListWarnRest(&[
-                        Allow(Target::Crate),
-                        AllowSilent(Target::Param),
-                    ]),
-                );
+                cx.check_target(sym::no_crate_inject.as_str(), &CRATE_DOC_TARGETS);
 
                 self.attribute.no_crate_inject = Some(path.span())
             }
@@ -677,13 +740,7 @@ impl DocParser {
                     return;
                 }
                 let span = path.span();
-                cx.check_target(
-                    concat!("(", stringify!($ident), ")"),
-                    &AllowedTargets::AllowListWarnRest(&[
-                        Allow(Target::Crate),
-                        AllowSilent(Target::Param), // Param has a custom error
-                    ]),
-                );
+                cx.check_target(concat!("(", stringify!($ident), ")"), &CRATE_DOC_TARGETS);
                 self.attribute.$ident = Some(span);
             }};
         }
@@ -699,13 +756,7 @@ impl DocParser {
                     return;
                 };
 
-                cx.check_target(
-                    s.as_str(),
-                    &AllowedTargets::AllowListWarnRest(&[
-                        Allow(Target::Crate),
-                        AllowSilent(Target::Param), // Param has a custom error
-                    ]),
-                );
+                cx.check_target(s.as_str(), &CRATE_DOC_TARGETS);
 
                 // FIXME: It's errorring when the attribute is passed multiple times on the command
                 // line.
@@ -741,7 +792,8 @@ impl DocParser {
             Some(sym::no_inline) => self.parse_inline(cx, path, args, DocInline::NoInline),
             Some(sym::masked) => {
                 gated!(doc_masked);
-                no_args!(masked)
+                no_args!(masked);
+                check_doc_masked(cx, path.span());
             }
             Some(sym::cfg) => {
                 gated!(doc_cfg);
@@ -779,7 +831,8 @@ impl DocParser {
             }
             Some(sym::fake_variadic) => {
                 gated!(rustdoc_internals);
-                no_args_and_not_crate_level!(fake_variadic)
+                no_args_and_not_crate_level!(fake_variadic);
+                check_fake_variadic(cx, path.span());
             }
             Some(sym::search_unbox) => {
                 gated!(rustdoc_internals);
@@ -864,9 +917,6 @@ impl DocParser {
     }
 
     fn accept_single_doc_attr(&mut self, cx: &mut AcceptContext<'_, '_>, args: &ArgParser) {
-        if cx.shared.target == Target::Param {
-            cx.emit_err(DocAttrNotParameters { span: cx.attr_span });
-        }
         match args {
             ArgParser::List(items) if !items.is_empty() => {
                 for i in items.mixed() {
@@ -934,45 +984,9 @@ impl AttributeParser for DocParser {
             this.accept_single_doc_attr(cx, args);
         },
     )];
-    // FIXME: Currently emitted from 2 different places, generating duplicated warnings.
-    const ALLOWED_TARGETS: AllowedTargets<'_> = AllowedTargets::AllowList(ALL_TARGETS);
-    // const ALLOWED_TARGETS: AllowedTargets<'_> = AllowedTargets::AllowListWarnRest(&[
-    //     Allow(Target::ExternCrate),
-    //     Allow(Target::Use),
-    //     Allow(Target::Static),
-    //     Allow(Target::Const),
-    //     Allow(Target::Fn),
-    //     Allow(Target::Mod),
-    //     Allow(Target::ForeignMod),
-    //     Allow(Target::TyAlias),
-    //     Allow(Target::Enum),
-    //     Allow(Target::Variant),
-    //     Allow(Target::Struct),
-    //     Allow(Target::Field),
-    //     Allow(Target::Union),
-    //     Allow(Target::Trait),
-    //     Allow(Target::TraitAlias),
-    //     Allow(Target::Impl { of_trait: true }),
-    //     Allow(Target::Impl { of_trait: false }),
-    //     Allow(Target::AssocConst(AssocCtxt::Impl { of_trait: false })),
-    //     Allow(Target::AssocConst(AssocCtxt::Trait)),
-    //     Allow(Target::AssocConst(AssocCtxt::Impl { of_trait: true })),
-    //     Allow(Target::Method(MethodKind::Inherent)),
-    //     Allow(Target::Method(MethodKind::Trait { body: true })),
-    //     Allow(Target::Method(MethodKind::Trait { body: false })),
-    //     Allow(Target::Method(MethodKind::TraitImpl)),
-    //     Allow(Target::AssocTy(AssocCtxt::Impl { of_trait: false })),
-    //     Allow(Target::AssocTy(AssocCtxt::Trait)),
-    //     Allow(Target::AssocTy(AssocCtxt::Impl { of_trait: true })),
-    //     Allow(Target::ForeignFn),
-    //     Allow(Target::ForeignStatic),
-    //     Allow(Target::ForeignTy),
-    //     Allow(Target::MacroDef),
-    //     Allow(Target::Crate),
-    //     Error(Target::WherePredicate),
-    // ]);
+    const ALLOWED_TARGETS: AllowedTargets<'_> = DOC_TARGETS;
 
-    fn finalize(self, _cx: &FinalizeContext<'_, '_>) -> Option<AttributeKind> {
+    fn finalize(self, _cx: &mut FinalizeContext<'_, '_>) -> Option<AttributeKind> {
         if self.nb_doc_attrs != 0 {
             Some(AttributeKind::Doc(Box::new(self.attribute)))
         } else {
@@ -980,3 +994,57 @@ impl AttributeParser for DocParser {
         }
     }
 }
+
+const CRATE_DOC_TARGETS: AllowedTargets<'static> = {
+    AllowedTargets::AllowList(&[
+        // tidy-alphabetical-start
+        Allow(Target::Crate),
+        Warn(Target::Arm),
+        Warn(Target::AssocConst(AssocCtxt::Impl { of_trait: false })),
+        Warn(Target::AssocConst(AssocCtxt::Impl { of_trait: true })),
+        Warn(Target::AssocConst(AssocCtxt::Trait)),
+        Warn(Target::AssocTy(AssocCtxt::Impl { of_trait: false })),
+        Warn(Target::AssocTy(AssocCtxt::Impl { of_trait: true })),
+        Warn(Target::AssocTy(AssocCtxt::Trait)),
+        Warn(Target::Break),
+        Warn(Target::Closure),
+        Warn(Target::Const),
+        Warn(Target::ConstParam),
+        Warn(Target::Enum),
+        Warn(Target::ExprField),
+        Warn(Target::Expression),
+        Warn(Target::ExternCrate),
+        Warn(Target::Field),
+        Warn(Target::Fn),
+        Warn(Target::ForLoop),
+        Warn(Target::ForeignFn),
+        Warn(Target::ForeignMod),
+        Warn(Target::ForeignStatic),
+        Warn(Target::ForeignTy),
+        Warn(Target::GlobalAsm),
+        Warn(Target::Impl { of_trait: false }),
+        Warn(Target::Impl { of_trait: true }),
+        Warn(Target::LifetimeParam),
+        Warn(Target::Loop),
+        Warn(Target::MacroCall),
+        Warn(Target::MacroDef),
+        Warn(Target::Method(MethodKind::Inherent)),
+        Warn(Target::Method(MethodKind::Trait { body: false })),
+        Warn(Target::Method(MethodKind::Trait { body: true })),
+        Warn(Target::Method(MethodKind::TraitImpl)),
+        Warn(Target::Mod),
+        Warn(Target::PatField),
+        Warn(Target::Statement),
+        Warn(Target::Static),
+        Warn(Target::Struct),
+        Warn(Target::Trait),
+        Warn(Target::TraitAlias),
+        Warn(Target::TyAlias),
+        Warn(Target::TypeParam),
+        Warn(Target::Union),
+        Warn(Target::Use),
+        Warn(Target::Variant),
+        Warn(Target::While),
+        // tidy-alphabetical-end
+    ])
+};

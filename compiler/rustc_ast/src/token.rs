@@ -11,7 +11,6 @@ use rustc_span::symbol::IdentPrintMode;
 use rustc_span::{self as sp, DUMMY_SP, ErrorGuaranteed, Span, Symbol, kw, sym};
 
 use crate::ast;
-use crate::util::case::Case;
 
 /// Represents the kind of doc comment it is, ie `///` or `#[doc = ""]`.
 #[derive(Clone, Copy, PartialEq, Eq, Encodable, Decodable, Debug, StableHash)]
@@ -317,8 +316,8 @@ pub fn ident_can_begin_expr(name: Symbol, span: Span, kind: IdentKind) -> bool {
 
     let ident_token = Token::new(Ident(name, kind), span);
 
-    // FIXME: Remove `box` from this list given we officially no longer support box expressions
-    //        (#108471) (needs lang FCP as it affects stable macro matching behavior).
+    // NOTE: We officially no longer support box expressions (#108471),
+    // but `box` is still reserved for future use.
     !ident_token.is_reserved_ident()
         || ident_token.is_path_segment_keyword()
         || [
@@ -1121,6 +1120,13 @@ pub fn ident_of_kind_is_reserved(id: sp::Ident, kind: IdentKind) -> bool {
         IdentKind::Raw => false,
         IdentKind::ForcedKeyword => true,
     }
+}
+
+/// Whether to ignore case (`fn` vs `Fn` vs `FN`) or not. Used for recovering.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Case {
+    Sensitive,
+    Insensitive,
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Encodable, Decodable, Hash, StableHash)]

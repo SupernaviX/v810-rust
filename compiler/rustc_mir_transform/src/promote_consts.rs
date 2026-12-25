@@ -295,7 +295,8 @@ impl<'tcx> Validator<'_, 'tcx> {
             // Recurse directly.
             ProjectionElem::ConstantIndex { .. }
             | ProjectionElem::Subslice { .. }
-            | ProjectionElem::UnwrapUnsafeBinder(_) => {}
+            | ProjectionElem::UnwrapUnsafeBinder(_)
+            | ProjectionElem::Wrap(_) => {}
 
             // Never recurse.
             ProjectionElem::PhantomDeref
@@ -357,6 +358,10 @@ impl<'tcx> Validator<'_, 'tcx> {
                     // No promotion of union field accesses.
                     return Err(Unpromotable);
                 }
+            }
+
+            ProjectionElem::View(..) => {
+                // FIXME(scrabsha): i don't think we need to check anything here?
             }
         }
 
@@ -507,7 +512,7 @@ impl<'tcx> Validator<'_, 'tcx> {
                             };
                             // Furthermore, for signed division, we also have to exclude `int::MIN /
                             // -1`.
-                            if lhs_ty.is_signed() && rhs_val.to_int(sz) == -1 {
+                            if lhs_ty.signedness().is_signed() && rhs_val.to_int(sz) == -1 {
                                 // The RHS is -1, so we have to be careful. But is the LHS int::MIN?
                                 if let Operand::Constant(lhs_c) = lhs
                                     && self.should_evaluate_for_promotion_checks(lhs_c.const_)
@@ -608,7 +613,7 @@ impl<'tcx> Validator<'_, 'tcx> {
         loop {
             safe_blocks.insert(safe_block);
             // Let's see if we can find another safe block.
-            safe_block = match body.basic_blocks[safe_block].terminator().kind {
+            safe_block = match body.basic_blocks[safe_block].terminator.kind {
                 TerminatorKind::Goto { target, .. } => target,
                 TerminatorKind::Call { target: Some(target), .. }
                 | TerminatorKind::Drop { target, .. } => {
@@ -654,7 +659,7 @@ impl<'tcx> Validator<'_, 'tcx> {
         // Functions marked `#[rustc_promotable]` are explicitly allowed to be promoted, so we can
         // accept them at this point.
         let fn_ty = callee.ty(self.body, self.tcx);
-        if let ty::FnDef(def_id, _) = *fn_ty.kind() {
+        if let ty::FnDef(def_id, _) = fn_ty.kind() {
             if self.tcx.is_promotable_const_fn(def_id) {
                 return Ok(());
             }
@@ -675,7 +680,7 @@ impl<'tcx> Validator<'_, 'tcx> {
             return Err(Unpromotable);
         }
         // Make sure the callee is a `const fn`.
-        let is_const_fn = match *fn_ty.kind() {
+        let is_const_fn = match fn_ty.kind() {
             ty::FnDef(def_id, _) => self.tcx.is_const_fn(def_id),
             _ => false,
         };
@@ -827,9 +832,9 @@ impl<'a, 'tcx> Promoter<'a, 'tcx> {
             self.assign(new_temp, rvalue, source_info.span);
         } else {
             let terminator = if self.keep_original {
-                self.source[loc.block].terminator().clone()
+                self.source[loc.block].terminator.clone()
             } else {
-                let terminator = self.source[loc.block].terminator_mut();
+                let terminator = &mut self.source[loc.block].terminator;
                 let target = match &terminator.kind {
                     TerminatorKind::Call { target: Some(target), .. } => *target,
                     kind => {
@@ -858,7 +863,7 @@ impl<'a, 'tcx> Promoter<'a, 'tcx> {
                     let last = self.promoted.basic_blocks.last_index().unwrap();
                     let new_target = self.new_block();
 
-                    *self.promoted[last].terminator_mut() = Terminator {
+                    self.promoted[last].terminator = Terminator {
                         kind: TerminatorKind::Call {
                             func,
                             args,
@@ -1086,7 +1091,7 @@ fn promote_candidates<'tcx>(
             }
             _ => true,
         });
-        let terminator = block.terminator_mut();
+        let terminator = &mut block.terminator;
         if let TerminatorKind::Drop { place, target, .. } = &terminator.kind
             && let Some(index) = place.as_local()
         {

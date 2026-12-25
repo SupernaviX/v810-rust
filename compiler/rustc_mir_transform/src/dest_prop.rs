@@ -276,7 +276,7 @@ impl<'tcx> MutVisitor<'tcx> for Merger<'tcx> {
             StatementKind::StorageDead(local) | StatementKind::StorageLive(local)
                 if self.merged_locals.contains(*local) =>
             {
-                statement.make_nop(true);
+                statement.make_nop();
             }
             _ => (),
         };
@@ -289,7 +289,7 @@ impl<'tcx> MutVisitor<'tcx> for Merger<'tcx> {
                         // (this includes the original statement we wanted to eliminate).
                         if dest == place {
                             debug!("{:?} turned into self-assignment, deleting", location);
-                            statement.make_nop(true);
+                            statement.make_nop();
                         }
                     }
                     _ => {}
@@ -601,7 +601,7 @@ fn save_as_intervals<'tcx>(
         // Setup the new block.
         state.start_block(&entry_states[block]);
 
-        let term = block_data.terminator();
+        let term = &block_data.terminator;
 
         // Ensure we have a non-zero live range even for dead stores. This is done by marking all
         // the written-to locals as live in the second half of the statement.

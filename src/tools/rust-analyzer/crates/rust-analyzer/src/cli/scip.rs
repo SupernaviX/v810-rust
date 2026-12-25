@@ -12,12 +12,12 @@ use load_cargo::{LoadCargoConfig, ProcMacroServerChoice, load_workspace_at};
 use rustc_hash::{FxHashMap, FxHashSet};
 use scip::types::{self as scip_types, SymbolInformation};
 use tracing::error;
-use vfs::FileId;
+use vfs::{FileId, LineEndings};
 
 use crate::{
     cli::flags,
     config::ConfigChange,
-    line_index::{LineEndings, LineIndex, PositionEncoding},
+    line_index::{LineIndex, PositionEncoding},
 };
 
 impl flags::Scip {
@@ -192,7 +192,7 @@ impl flags::Scip {
                 }
 
                 let enclosing_range = match token.definition_body {
-                    Some(def_body) if def_body.file_id == file_id => {
+                    Some(def_body) if is_definition && def_body.file_id == file_id => {
                         text_range_to_scip_range(&line_index, def_body.range)
                     }
                     _ => Vec::new(),

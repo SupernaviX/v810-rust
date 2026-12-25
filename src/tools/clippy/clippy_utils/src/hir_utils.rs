@@ -14,8 +14,9 @@ use rustc_hir::{
     Expr, ExprField, ExprKind, FnDecl, FnRetTy, FnSig, GenericArg, GenericArgs, GenericBound, GenericBounds,
     GenericParam, GenericParamKind, GenericParamSource, Generics, HirId, HirIdMap, InlineAsmOperand, ItemId, ItemKind,
     LetExpr, Lifetime, LifetimeKind, LifetimeParamKind, Node, ParamName, Pat, PatExpr, PatExprKind, PatField, PatKind,
-    Path, PathSegment, PreciseCapturingArgKind, PrimTy, QPath, Stmt, StmtKind, StructTailExpr, TraitBoundModifiers, Ty,
-    TyFieldPath, TyKind, TyPat, TyPatKind, UseKind, UseTree, WherePredicate, WherePredicateKind,
+    Path, PathSegment, PlaceExpr, PlaceExprKind, PreciseCapturingArgKind, PrimTy, QPath, Stmt, StmtKind,
+    StructTailExpr, TraitBoundModifiers, Ty, TyFieldPath, TyKind, TyPat, TyPatKind, UseKind, UseTree, WherePredicate,
+    WherePredicateKind,
 };
 use rustc_lexer::{FrontmatterAllowed, TokenKind, tokenize};
 use rustc_lint::LateContext;
@@ -626,6 +627,9 @@ impl HirEqInterExpr<'_, '_, '_> {
             (ExprKind::Type(le, lt), ExprKind::Type(re, rt)) => self.eq_expr(le, re) && self.eq_ty(lt, rt),
             (ExprKind::Unary(l_op, le), ExprKind::Unary(r_op, re)) => l_op == r_op && self.eq_expr(le, re),
             (ExprKind::Yield(le, _), ExprKind::Yield(re, _)) => return self.eq_expr(le, re),
+            (ExprKind::ViewProjection(l_base, l_fields), ExprKind::ViewProjection(r_base, r_fields)) => {
+                l_fields == r_fields && self.eq_expr(l_base, r_base)
+            },
             (
                 // Else branches for branches above, grouped as per `match_same_arms`.
                 | ExprKind::AddrOf(..)
@@ -659,7 +663,9 @@ impl HirEqInterExpr<'_, '_, '_> {
                 | ExprKind::Type(..)
                 | ExprKind::Unary(..)
                 | ExprKind::Yield(..)
+                | ExprKind::RawHandle(..)
                 | ExprKind::UnsafeBinderCast(..)
+                | ExprKind::ViewProjection(..)
 
                 // --- Special cases that do not have a positive branch.
 
@@ -1406,7 +1412,23 @@ impl<'a, 'tcx> SpanlessHash<'a, 'tcx> {
                     self.hash_ty(ty);
                 }
             },
+            ExprKind::RawHandle(expr) => self.hash_place_expr(expr),
             ExprKind::Err(_) => {},
+
+            // FIXME(scrabsha):
+            ExprKind::ViewProjection { .. } => unimplemented!(),
+        }
+    }
+
+    pub fn hash_place_expr(&mut self, pe: &PlaceExpr<'_>) {
+        self.hash_qpath(&pe.path);
+        pe.projections.len().hash(&mut self.s);
+        for proj in pe.projections {
+            mem::discriminant(proj).hash(&mut self.s);
+            match *proj {
+                PlaceExprKind::Field(ident, _) => self.hash_name(ident.name),
+                PlaceExprKind::Deref(_) => {},
+            }
         }
     }
 

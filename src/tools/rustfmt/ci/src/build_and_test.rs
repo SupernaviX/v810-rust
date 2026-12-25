@@ -29,7 +29,7 @@ pub fn runner() -> Result<(), String> {
 
     // Print version information
     run_command_with_env("rustc", &["-Vv"], ".", &env)?;
-    run_command_with_env("cargo", &["-v"], ".", &env)?;
+    run_command_with_env("cargo", &["-V"], ".", &env)?;
 
     // Build and test main crate
     let options: &[&str] =
@@ -43,7 +43,7 @@ pub fn runner() -> Result<(), String> {
 
     // Build and test config_proc_macro
     run_tests_in_dir(&env, "config_proc_macro")?;
-    run_tests_in_dir(&env, "check_diff")?;
+    run_tests_in_dir(&env, "diff_check")?;
 
     Ok(())
 }

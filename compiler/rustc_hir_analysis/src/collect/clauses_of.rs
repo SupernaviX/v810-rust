@@ -512,7 +512,7 @@ pub(super) fn explicit_clauses_of<'tcx>(
             //     identity args of the trait.
             // * It must be an associated type for this trait (*not* a
             //   supertrait).
-            if let &ty::Alias(
+            if let ty::Alias(
                 _,
                 ty::AliasTy { kind: ty::Projection { def_id: projection_def_id }, args, .. },
             ) = ty.kind()
@@ -780,6 +780,7 @@ pub(super) fn assert_only_contains_clauses_from<'tcx>(
                             `{filter:?}` implied bounds: {clause:?}"
                         );
                     }
+                    ty::ClauseKind::CompressedTrait(_) => unreachable!(),
 
                     ty::ClauseKind::RegionOutlives(_)
                     | ty::ClauseKind::ConstArgHasType(_, _)
@@ -805,6 +806,7 @@ pub(super) fn assert_only_contains_clauses_from<'tcx>(
                             `{filter:?}` implied bounds: {clause:?}"
                         );
                     }
+                    ty::ClauseKind::CompressedTrait(_) => unreachable!(),
 
                     ty::ClauseKind::Projection(_)
                     | ty::ClauseKind::TypeOutlives(_)

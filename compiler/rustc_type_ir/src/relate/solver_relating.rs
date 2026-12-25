@@ -1,7 +1,7 @@
 use tracing::{debug, instrument};
 
 use self::combine::{PredicateEmittingRelation, super_combine_consts, super_combine_tys};
-use crate::data_structures::DelayedSet;
+use crate::predicates::Predicate;
 use crate::relate::combine::combine_ty_args;
 pub use crate::relate::*;
 use crate::solve::{Goal, VisibleForLeakCheck};
@@ -15,10 +15,7 @@ pub trait RelateExt: InferCtxtLike {
         variance: ty::Variance,
         rhs: T,
         span: <Self::Interner as Interner>::Span,
-    ) -> Result<
-        Vec<Goal<Self::Interner, <Self::Interner as Interner>::Predicate>>,
-        TypeError<Self::Interner>,
-    >;
+    ) -> Result<Vec<Goal<Self::Interner, Predicate<Self::Interner>>>, TypeError<Self::Interner>>;
 }
 
 impl<Infcx: InferCtxtLike> RelateExt for Infcx {
@@ -29,10 +26,8 @@ impl<Infcx: InferCtxtLike> RelateExt for Infcx {
         variance: ty::Variance,
         rhs: T,
         span: <Self::Interner as Interner>::Span,
-    ) -> Result<
-        Vec<Goal<Self::Interner, <Self::Interner as Interner>::Predicate>>,
-        TypeError<Self::Interner>,
-    > {
+    ) -> Result<Vec<Goal<Self::Interner, Predicate<Self::Interner>>>, TypeError<Self::Interner>>
+    {
         let mut relate = SolverRelating::new(self, variance, param_env, span);
         relate.relate(lhs, rhs)?;
         Ok(relate.goals)
@@ -47,30 +42,7 @@ pub struct SolverRelating<'infcx, Infcx, I: Interner> {
     span: I::Span,
     // Mutable fields.
     ambient_variance: ty::Variance,
-    goals: Vec<Goal<I, I::Predicate>>,
-    /// The cache only tracks the `ambient_variance` as it's the
-    /// only field which is mutable and which meaningfully changes
-    /// the result when relating types.
-    ///
-    /// The cache does not track whether the state of the
-    /// `Infcx` has been changed or whether we've added any
-    /// goals to `self.goals`. Whether a goal is added once or multiple
-    /// times is not really meaningful.
-    ///
-    /// Changes in the inference state may delay some type inference to
-    /// the next fulfillment loop. Given that this loop is already
-    /// necessary, this is also not a meaningful change. Consider
-    /// the following three relations:
-    /// ```text
-    /// Vec<?0> sub Vec<?1>
-    /// ?0 eq u32
-    /// Vec<?0> sub Vec<?1>
-    /// ```
-    /// Without a cache, the second `Vec<?0> sub Vec<?1>` would eagerly
-    /// constrain `?1` to `u32`. When using the cache entry from the
-    /// first time we've related these types, this only happens when
-    /// later proving the `Subtype(?0, ?1)` goal from the first relation.
-    cache: DelayedSet<(ty::Variance, I::Ty, I::Ty)>,
+    goals: Vec<Goal<I, Predicate<I>>>,
 }
 
 impl<'infcx, Infcx, I> SolverRelating<'infcx, Infcx, I>
@@ -85,14 +57,7 @@ where
         span: I::Span,
     ) -> Self {
         debug_assert!(infcx.next_trait_solver());
-        SolverRelating {
-            infcx,
-            span,
-            ambient_variance,
-            param_env,
-            goals: vec![],
-            cache: Default::default(),
-        }
+        SolverRelating { infcx, span, ambient_variance, param_env, goals: vec![] }
     }
 }
 
@@ -152,10 +117,6 @@ where
         let infcx = self.infcx;
         let a = infcx.shallow_resolve(a);
         let b = infcx.shallow_resolve(b);
-
-        if self.cache.contains(&(self.ambient_variance, a, b)) {
-            return Ok(a);
-        }
 
         match (a.kind(), b.kind()) {
             (ty::Infer(ty::TyVar(a_id)), ty::Infer(ty::TyVar(b_id))) => {
@@ -231,8 +192,6 @@ where
                 super_combine_tys(self.infcx, self, a, b)?;
             }
         }
-
-        assert!(self.cache.insert((self.ambient_variance, a, b)));
 
         Ok(a)
     }
@@ -353,14 +312,14 @@ where
 
     fn register_predicates(
         &mut self,
-        obligations: impl IntoIterator<Item: ty::Upcast<I, I::Predicate>>,
+        obligations: impl IntoIterator<Item: ty::Upcast<I, Predicate<I>>>,
     ) {
         self.goals.extend(
             obligations.into_iter().map(|pred| Goal::new(self.infcx.cx(), self.param_env, pred)),
         );
     }
 
-    fn register_goals(&mut self, obligations: impl IntoIterator<Item = Goal<I, I::Predicate>>) {
+    fn register_goals(&mut self, obligations: impl IntoIterator<Item = Goal<I, Predicate<I>>>) {
         self.goals.extend(obligations);
     }
 }

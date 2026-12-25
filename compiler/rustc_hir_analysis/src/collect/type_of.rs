@@ -8,11 +8,10 @@ use rustc_hir::{self as hir, AmbigArg, HirId};
 use rustc_middle::ty::print::{with_forced_trimmed_paths, with_types_for_suggestion};
 use rustc_middle::ty::util::IntTypeExt;
 use rustc_middle::ty::{self, DefiningScopeKind, IsSuggestable, Ty, TyCtxt, TypeVisitableExt};
-use rustc_span::{DUMMY_SP, Ident, Span, bug, span_bug};
+use rustc_span::{DUMMY_SP, Span, bug, span_bug};
 use tracing::instrument;
 
 use super::{HirPlaceholderCollector, ItemCtxt, bad_placeholder};
-use crate::check::wfcheck::check_static_item;
 use crate::diagnostics::ParamInTyOfConstParam;
 use crate::hir_ty_lowering::HirTyLowerer;
 
@@ -107,7 +106,7 @@ pub(super) fn type_of(tcx: TyCtxt<'_>, def_id: LocalDefId) -> ty::EarlyBinder<'_
                             hir_body_id,
                             ty.span,
                             rhs.span(tcx),
-                            item.ident,
+                            item.generics.span.shrink_to_hi(),
                             "associated constant",
                         )
                     })
@@ -133,7 +132,7 @@ pub(super) fn type_of(tcx: TyCtxt<'_>, def_id: LocalDefId) -> ty::EarlyBinder<'_
                         hir_body_id,
                         ty.span,
                         rhs.span(tcx),
-                        item.ident,
+                        item.generics.span.shrink_to_hi(),
                         "associated constant",
                     )
                 } else {
@@ -158,22 +157,14 @@ pub(super) fn type_of(tcx: TyCtxt<'_>, def_id: LocalDefId) -> ty::EarlyBinder<'_
                         Some(body_id.hir_id),
                         ty.span,
                         tcx.hir_body(body_id).value.span,
-                        ident,
+                        ident.span.shrink_to_hi(),
                         "static variable",
                     )
                 } else {
-                    let ty = icx.lower_ty(ty);
-                    // MIR relies on references to statics being scalars.
-                    // Verify that here to avoid ill-formed MIR.
-                    // We skip the `Sync` check to avoid cycles for type-alias-impl-trait,
-                    // relying on the fact that non-Sync statics don't ICE the rest of the compiler.
-                    match check_static_item(tcx, def_id, ty, /* should_check_for_sync */ false) {
-                        Ok(()) => ty,
-                        Err(guar) => Ty::new_error(tcx, guar),
-                    }
+                    icx.lower_ty(ty)
                 }
             }
-            ItemKind::Const(ident, _, ty, rhs) => {
+            ItemKind::Const(_, generics, ty, rhs) => {
                 if ty.is_suggestable_infer_ty() {
                     let hir_body_id = match rhs {
                         ConstItemRhs::Body(body) => Some(body.hir_id),
@@ -185,7 +176,7 @@ pub(super) fn type_of(tcx: TyCtxt<'_>, def_id: LocalDefId) -> ty::EarlyBinder<'_
                         hir_body_id,
                         ty.span,
                         rhs.span(tcx),
-                        ident,
+                        generics.span.shrink_to_hi(),
                         "constant",
                     )
                 } else {
@@ -228,17 +219,7 @@ pub(super) fn type_of(tcx: TyCtxt<'_>, def_id: LocalDefId) -> ty::EarlyBinder<'_
             ForeignItemKind::Fn(_, _, _generics) => {
                 new_bound_fn_def(foreign_item.hir_id(), def_id.to_def_id())
             }
-            ForeignItemKind::Static(ty, _, _) => {
-                let ty = icx.lower_ty(ty);
-                // MIR relies on references to statics being scalars.
-                // Verify that here to avoid ill-formed MIR.
-                // We skip the `Sync` check to avoid cycles for type-alias-impl-trait,
-                // relying on the fact that non-Sync statics don't ICE the rest of the compiler.
-                match check_static_item(tcx, def_id, ty, /* should_check_for_sync */ false) {
-                    Ok(()) => ty,
-                    Err(guar) => Ty::new_error(tcx, guar),
-                }
-            }
+            ForeignItemKind::Static(ty, _, _) => icx.lower_ty(ty),
             ForeignItemKind::Type => Ty::new_foreign(tcx, def_id.to_def_id()),
         },
 
@@ -452,7 +433,7 @@ fn infer_placeholder_type<'tcx>(
     hir_body_id: Option<HirId>,
     ty_span: Span,
     body_span: Span,
-    item_ident: Ident,
+    generics_or_ident_span: Span,
     kind: &'static str,
 ) -> Ty<'tcx> {
     let tcx = cx.tcx();
@@ -491,7 +472,7 @@ fn infer_placeholder_type<'tcx>(
             }
             if !ty.references_error() {
                 // Only suggest adding `:` if it was missing (and suggested by parsing diagnostic).
-                let colon = if ty_span == item_ident.span.shrink_to_hi() { ":" } else { "" };
+                let colon = if ty_span == generics_or_ident_span { ":" } else { "" };
 
                 // The parser provided a sub-optimal `HasPlaceholders` suggestion for the type.
                 // We are typeck and have the real type, so remove that and suggest the actual type.
@@ -500,7 +481,7 @@ fn infer_placeholder_type<'tcx>(
                 }
 
                 if let Some(ty) = ty.make_suggestable(tcx, false, None) {
-                    err.span_suggestion(
+                    err.span_suggestion_verbose(
                         ty_span,
                         format!("provide a type for the {kind}"),
                         with_types_for_suggestion!(format!("{colon} {ty}")),

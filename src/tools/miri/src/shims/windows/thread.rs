@@ -1,6 +1,7 @@
 use rustc_abi::ExternAbi;
 
 use self::shims::windows::handle::{EvalContextExt as _, Handle, PseudoHandle};
+use crate::shims::os_str::bytes_to_os_str;
 use crate::*;
 
 impl<'tcx> EvalContextExt<'tcx> for crate::MiriInterpCx<'tcx> {}
@@ -14,7 +15,7 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         start_op: &OpTy<'tcx>,
         arg_op: &OpTy<'tcx>,
         flags_op: &OpTy<'tcx>,
-        thread_op: &OpTy<'tcx>,
+        thread_id_op: &OpTy<'tcx>,
     ) -> InterpResult<'tcx, ThreadId> {
         let ecx = self.eval_context_mut();
 
@@ -24,13 +25,7 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         let start_routine = ecx.read_pointer(start_op)?;
         let func_arg = ecx.read_immediate(arg_op)?;
         let flags = ecx.read_scalar(flags_op)?.to_u32()?;
-
-        let thread = if ecx.ptr_is_null(ecx.read_pointer(thread_op)?)? {
-            None
-        } else {
-            let thread_info_place = ecx.deref_pointer(thread_op)?;
-            Some(thread_info_place)
-        };
+        let thread_id_place = ecx.deref_pointer(thread_id_op)?;
 
         let stack_size_param_is_a_reservation =
             ecx.eval_windows_u32("c", "STACK_SIZE_PARAM_IS_A_RESERVATION");
@@ -45,13 +40,16 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
             throw_unsup_format!("non-null `lpThreadAttributes` in `CreateThread`")
         }
 
-        ecx.start_regular_thread(
-            thread,
+        let thread_id = ecx.start_regular_thread(
             start_routine,
             ExternAbi::System { unwind: false },
             func_arg,
             ecx.layout_of(ecx.tcx.types.u32)?,
-        )
+        )?;
+        if !ecx.ptr_is_null(thread_id_place.ptr())? {
+            ecx.write_int(thread_id.to_u32(), &thread_id_place)?;
+        }
+        interp_ok(thread_id)
     }
 
     fn WaitForSingleObject(
@@ -84,5 +82,58 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         )?;
 
         interp_ok(())
+    }
+
+    declare_shim! {
+        name: SetThreadDescription,
+        sig: extern "system" fn(winapi::HANDLE, *_) -> i32,
+    }
+    fn SetThreadDescription(
+        &mut self,
+        [handle, name]: [&OpTy<'tcx>; 2],
+        dest: &MPlaceTy<'tcx>,
+    ) -> InterpResult<'tcx> {
+        let ecx = self.eval_context_mut();
+
+        let handle = ecx.read_handle(handle, "SetThreadDescription")?;
+        let name = ecx.read_wide_str(ecx.read_pointer(name)?)?;
+
+        let thread = match handle {
+            Handle::Thread(thread) => thread,
+            Handle::Pseudo(PseudoHandle::CurrentThread) => ecx.active_thread(),
+            _ => ecx.invalid_handle("SetThreadDescription")?,
+        };
+        // FIXME: use non-lossy conversion
+        ecx.set_thread_name(thread, String::from_utf16_lossy(&name).into_bytes());
+        ecx.write_int(0, dest)
+    }
+
+    declare_shim! {
+        name: GetThreadDescription,
+        sig: extern "system" fn(winapi::HANDLE, **u16) -> i32,
+    }
+    fn GetThreadDescription(
+        &mut self,
+        [handle, name_ptr]: [&OpTy<'tcx>; 2],
+        dest: &MPlaceTy<'tcx>,
+    ) -> InterpResult<'tcx> {
+        let ecx = self.eval_context_mut();
+
+        let handle = ecx.read_handle(handle, "GetThreadDescription")?;
+        let name_ptr = ecx.deref_pointer(name_ptr)?; // the pointer where we should store the ptr to the name
+
+        let thread = match handle {
+            Handle::Thread(thread) => thread,
+            Handle::Pseudo(PseudoHandle::CurrentThread) => ecx.active_thread(),
+            _ => ecx.invalid_handle("GetThreadDescription")?,
+        };
+        // Looks like the default thread name is empty.
+        let name = ecx.get_thread_name(thread).unwrap_or(b"").to_owned();
+        let name =
+            ecx.alloc_os_str_as_wide_str(bytes_to_os_str(&name)?, MiriMemoryKind::WinLocal.into())?;
+        let name = Scalar::from_maybe_pointer(name, ecx);
+
+        ecx.write_scalar(name, &name_ptr)?;
+        ecx.write_int(0, dest)
     }
 }

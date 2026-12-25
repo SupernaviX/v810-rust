@@ -85,18 +85,8 @@
 //
 // Library features:
 // tidy-alphabetical-start
-#![feature(asm_experimental_arch)]
 #![feature(byte_str_internals)]
-#![feature(cfg_target_has_reliable_f16_f128)]
-#![feature(const_cmp)]
-#![feature(const_destruct)]
-#![feature(const_eval_select)]
-#![feature(const_select_unpredictable)]
-#![feature(core_intrinsics)]
-#![feature(coverage_attribute)]
-#![feature(disjoint_bitor)]
 #![feature(io_const_error)]
-#![feature(offset_of_enum)]
 #![feature(panic_internals)]
 #![feature(pattern_types)]
 #![feature(ub_checks)]
@@ -108,13 +98,20 @@
 #![feature(allow_internal_unsafe)]
 #![feature(allow_internal_unstable)]
 #![feature(arbitrary_self_types_pointers)]
+#![feature(asm_experimental_arch)]
 #![feature(auto_traits)]
+#![feature(cfg_c_types)]
+#![feature(cfg_overflow_checks)]
 #![feature(cfg_sanitize)]
 #![feature(cfg_target_has_atomic)]
+#![feature(cfg_target_has_reliable_f16_f128)]
+#![feature(cfg_target_has_reliable_f16b)]
 #![feature(cfg_ub_checks)]
 #![feature(const_closures)]
+#![feature(const_destruct)]
 #![feature(const_precise_live_drops)]
 #![feature(const_trait_impl)]
+#![feature(coverage_attribute)]
 #![feature(decl_macro)]
 #![feature(deprecated_suggestion)]
 #![feature(derive_const)]
@@ -146,6 +143,7 @@
 #![feature(must_not_suspend)]
 #![feature(negative_impls)]
 #![feature(no_core)]
+#![feature(offset_of_enum)]
 #![feature(pin_macro_internals)]
 #![feature(prelude_import)]
 #![feature(register_tool)]
@@ -246,6 +244,12 @@ pub use crate::macros::cfg_select;
 #[macro_use]
 mod internal_macros;
 
+#[unstable(feature = "gca_min_const_items", issue = "132980", implied_by = "gca_adts")]
+pub use crate::marker::gca;
+
+#[unstable(feature = "temporary_rescoping", issue = "167166")]
+pub mod temporary_rescoping;
+
 #[path = "num/shells/legacy_int_modules.rs"]
 mod legacy_int_modules;
 #[stable(feature = "rust1", since = "1.0.0")]
@@ -342,7 +346,6 @@ pub mod future;
 pub mod task;
 
 /* Heap memory allocator trait */
-#[allow(missing_docs)]
 pub mod alloc;
 
 // note: does not need to be public

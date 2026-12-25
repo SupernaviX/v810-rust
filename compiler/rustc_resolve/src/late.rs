@@ -5,7 +5,6 @@
 //!
 //! If you wonder why there's no `early.rs`, that's because it's split into three files -
 //! `build_reduced_graph.rs`, `macros.rs` and `imports.rs`.
-
 use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::debug_assert_matches;
@@ -29,6 +28,7 @@ use rustc_errors::{
 use rustc_hir::def::Namespace::{self, *};
 use rustc_hir::def::{CtorKind, DefKind, NonMacroAttrKind, PerNS};
 use rustc_hir::def_id::{CRATE_DEF_ID, DefId, LOCAL_CRATE, LocalDefId};
+use rustc_hir::definitions::PerParentDisambiguatorsMap;
 use rustc_hir::{MissingLifetimeKind, PrimTy};
 use rustc_lint_defs::builtin::{ELIDED_LIFETIMES_IN_PATHS, UNUSED_LABELS};
 use rustc_middle::middle::resolve::{
@@ -36,9 +36,11 @@ use rustc_middle::middle::resolve::{
 };
 use rustc_middle::middle::resolve_bound_vars::Set1;
 use rustc_middle::ty::{AssocTag, Visibility};
-use rustc_session::config::ResolveDocLinks;
 use rustc_session::diagnostics::feature_err;
-use rustc_span::{BytePos, DUMMY_SP, Ident, Span, Spanned, Symbol, bug, kw, respan, span_bug, sym};
+use rustc_session::output::ResolveDocLinks;
+use rustc_span::{
+    BytePos, DUMMY_SP, Ident, ParentlessSpan, Span, Spanned, Symbol, bug, kw, respan, span_bug, sym,
+};
 use rustc_structures::CrateType;
 use smallvec::{SmallVec, smallvec};
 use thin_vec::ThinVec;
@@ -102,7 +104,7 @@ impl PatternSource {
 }
 
 impl IntoDiagArg for PatternSource {
-    fn into_diag_arg(self, _: &mut Option<std::path::PathBuf>) -> DiagArgValue {
+    fn full_string(self) -> DiagArgValue {
         DiagArgValue::Str(Cow::Borrowed(self.descr()))
     }
 }
@@ -1080,7 +1082,7 @@ impl<'ast, 'ra, 'tcx> Visitor<'ast> for LateResolutionVisitor<'_, 'ast, 'ra, 'tc
                 self.visit_ty(element_ty);
                 self.resolve_anon_const(length, AnonConstKind::ArrayLength);
             }
-            TyKind::GcaMacro(expr) => self.resolve_anon_const_manual(
+            TyKind::Gca(expr) => self.resolve_anon_const_manual(
                 true,
                 AnonConstKind::ConstArg(IsRepeatExpr::No),
                 |this| this.resolve_expr(expr, None),
@@ -1583,37 +1585,6 @@ impl<'ast, 'ra, 'tcx> Visitor<'ast> for LateResolutionVisitor<'_, 'ast, 'ra, 'tc
         if let Some(v) = f.default_value() {
             self.resolve_anon_const(v, AnonConstKind::FieldDefaultValue);
         }
-    }
-
-    fn visit_test_binder_forall(&mut self, forall: &'ast TestBinderForall) {
-        self.with_generic_param_rib(
-            &forall.generics.params,
-            RibKind::Normal,
-            forall.node_id,
-            LifetimeBinderKind::WhereBound,
-            forall.span,
-            |this| {
-                this.visit_generics(&forall.generics);
-                this.visit_test_binder_body(&forall.body)
-            },
-        );
-        // exit assertions don't have the bound vars in scope
-        if let Some(assert_on_exit) = &forall.assert_on_exit {
-            for constraint in assert_on_exit {
-                self.visit_test_binder_constraint(constraint);
-            }
-        }
-    }
-
-    fn visit_test_binder_exists(&mut self, exists: &'ast TestBinderExists) {
-        self.with_generic_param_rib(
-            &exists.params,
-            RibKind::Normal,
-            exists.node_id,
-            LifetimeBinderKind::WhereBound,
-            exists.span,
-            |this| visit::walk_test_binder_exists(this, exists),
-        );
     }
 
     fn visit_test_binder_bound_type_constraint(
@@ -2312,10 +2283,31 @@ impl<'a, 'ast, 'ra, 'tcx> LateResolutionVisitor<'a, 'ast, 'ra, 'tcx> {
         debug_assert_eq!(ident.name, kw::UnderscoreLifetime);
         debug!(?ident.span);
 
-        // Leave the responsibility to create the `LocalDefId` to lowering.
         let param = self.r.next_node_id();
-        let res = LifetimeRes::Fresh { param, kind };
+        let parent = self.r.current_owner.def_id;
+
+        // We use `create_def` of `tcx`, not of `self.r` as
+        // we do not need to insert the span into `tcx.untracked().source_span`
+        // as it will be accessed through `def_span` query which will fallback
+        // to `hir_span` which will get the span from `hir::GenericParam` generated
+        // during AST lowering (we also do not feed `def_span` query here).
+        // We also do not need API with expansion id which is designed to be used in `DefCollector`
+        // (see #167989 for details).
+        let def_id = self
+            .r
+            .tcx
+            .create_def(
+                parent,
+                Some(kw::UnderscoreLifetime),
+                DefKind::LifetimeParam,
+                None,
+                &mut self.r.disambiguators.get_or_create(parent),
+            )
+            .def_id();
+
+        let res = LifetimeRes::Fresh { def_id, kind };
         self.record_lifetime_def(param, res);
+        self.r.current_owner.node_id_to_def_id.insert(param, def_id);
 
         // Record the created lifetime parameter so lowering can pick it up and add it to HIR.
         self.r
@@ -2324,6 +2316,7 @@ impl<'a, 'ast, 'ra, 'tcx> LateResolutionVisitor<'a, 'ast, 'ra, 'tcx> {
             .entry(binder)
             .or_insert_with(Vec::new)
             .push((ident, param, kind));
+
         res
     }
 
@@ -3824,21 +3817,48 @@ impl<'a, 'ast, 'ra, 'tcx> LateResolutionVisitor<'a, 'ast, 'ra, 'tcx> {
         constraints: &'ast TestBinderConstraints,
         item_id: NodeId,
     ) {
-        let generics = &constraints.generics;
+        fn collect_params(body: &TestBinderBody, params: &mut Vec<GenericParam>) {
+            for item in &body.items {
+                match item {
+                    TestBinderItem::Forall(item) => {
+                        params.extend(item.generics.params.iter().cloned());
+                        collect_params(&item.body, params);
+                    }
+                    TestBinderItem::Exists(item) => {
+                        params.extend(item.params.iter().cloned());
+                        collect_params(&item.body, params);
+                    }
+                    TestBinderItem::RegionEquality { .. }
+                    | TestBinderItem::Constraint(..)
+                    | TestBinderItem::Predicate(..) => (),
+                }
+            }
+        }
+
+        let mut params = vec![];
+        collect_params(&constraints.body, &mut params);
+
         self.with_generic_param_rib(
-            &generics.params,
+            &constraints.generics.params,
             RibKind::Item(
-                HasGenericParams::Yes(generics.span),
+                HasGenericParams::Yes(constraints.generics.span),
                 self.r.tcx.def_kind(self.r.current_owner.def_id),
             ),
             item_id,
             LifetimeBinderKind::ImplBlock,
-            generics.span,
+            constraints.generics.span,
             |this| {
-                this.visit_generics(generics);
-                this.visit_test_binder_body(&constraints.body);
+                this.visit_generics(&constraints.generics);
+                this.with_generic_param_rib(
+                    &params,
+                    RibKind::Normal,
+                    item_id,
+                    LifetimeBinderKind::WhereBound,
+                    constraints.generics.span,
+                    |this| this.visit_test_binder_body(&constraints.body),
+                )
             },
-        );
+        )
     }
 
     fn resolve_impl_item(
@@ -5085,7 +5105,7 @@ impl<'a, 'ast, 'ra, 'tcx> LateResolutionVisitor<'a, 'ast, 'ra, 'tcx> {
                         }
                     })
                 {
-                    self.r.paths_matching_assoc_types.insert(path_span.with_parent(None));
+                    self.r.paths_matching_assoc_types.insert(ParentlessSpan::new(path_span));
                 }
 
                 if source.is_expected(res) || res == Res::Err {
@@ -5115,8 +5135,12 @@ impl<'a, 'ast, 'ra, 'tcx> LateResolutionVisitor<'a, 'ast, 'ra, 'tcx> {
                         // Check if we wrote `str::from_utf8` instead of `std::str::from_utf8`
                         let item_span = path.last().map_or(path_span, |segment| segment.ident.span);
 
-                        self.r.confused_type_with_std_module.insert(item_span, path_span);
-                        self.r.confused_type_with_std_module.insert(path_span, path_span);
+                        self.r
+                            .confused_type_with_std_module
+                            .insert(ParentlessSpan::new(item_span), path_span);
+                        self.r
+                            .confused_type_with_std_module
+                            .insert(ParentlessSpan::new(path_span), path_span);
                     }
                 }
 
@@ -5621,7 +5645,7 @@ impl<'a, 'ast, 'ra, 'tcx> LateResolutionVisitor<'a, 'ast, 'ra, 'tcx> {
             ExprKind::Block(ref block, label) => self.resolve_labeled_block(label, block.id, block),
 
             // Equivalent to `visit::walk_expr` + passing some context to children.
-            ExprKind::Field(ref subexpression, _) => {
+            ExprKind::Field(ref subexpression, _) | ExprKind::RawHandle(ref subexpression) => {
                 self.resolve_expr(subexpression, Some(expr));
             }
             ExprKind::MethodCall(MethodCall { ref seg, ref receiver, ref args, .. }) => {
@@ -5881,6 +5905,13 @@ impl<'a, 'ast, 'ra, 'tcx> LateResolutionVisitor<'a, 'ast, 'ra, 'tcx> {
 
         if finalize.path_span.from_expansion()
             || path.iter().any(|seg| seg.ident.span.from_expansion())
+        {
+            return;
+        }
+
+        // Derives copy paths of their input into the items they generate.
+        if let Some(item) = self.diag_metadata.current_item
+            && item.span.in_external_macro(self.r.tcx.sess.source_map())
         {
             return;
         }

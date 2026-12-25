@@ -8,6 +8,7 @@
 #![feature(binary_heap_into_iter_sorted)]
 #![feature(binary_heap_pop_if)]
 #![feature(borrowed_buf_init)]
+#![feature(btreemap_alloc)]
 #![feature(buf_read_has_data_left)]
 #![feature(byte_str)]
 #![feature(byte_str_to_string)]
@@ -52,7 +53,6 @@
 #![feature(string_replace_in_place)]
 #![feature(test)]
 #![feature(thin_box)]
-#![feature(titlecase)]
 #![feature(trusted_len)]
 #![feature(try_reserve_kind)]
 #![feature(try_with_capacity)]
@@ -60,6 +60,7 @@
 #![feature(unique_rc_arc)]
 #![feature(vec_deque_retain_range)]
 #![feature(vec_peek_mut)]
+#![feature(word_to_titlecase)]
 #![feature(write_all_vectored)]
 // tidy-alphabetical-end
 
@@ -72,6 +73,7 @@ mod arc;
 mod autotraits;
 mod borrow;
 mod boxed;
+mod btree;
 mod btree_set_hash;
 mod byte_str;
 mod c_str;

@@ -1,9 +1,9 @@
 use std::fmt;
 
 use itertools::Either;
-use rustc_abi as abi;
 use rustc_abi::{
-    Align, BackendRepr, FIRST_VARIANT, FieldIdx, Primitive, Size, TagEncoding, VariantIdx, Variants,
+    self as abi, Align, BackendRepr, FIRST_VARIANT, FieldIdx, Primitive, Signedness, Size,
+    TagEncoding, VariantIdx, Variants,
 };
 use rustc_attr_ir::lang_items::LangItem;
 use rustc_middle::mir::interpret::{Pointer, Scalar, alloc_range};
@@ -270,7 +270,7 @@ impl<'a, 'tcx, V: CodegenObject> OperandRef<'tcx, V> {
                 // Neither a scalar nor scalar pair. Load from a place
                 let base_addr = bx.static_addr_of(alloc, None);
 
-                let llval = bx.const_ptr_byte_offset(base_addr, offset);
+                let llval = bx.const_ptr_byte_offset_inbounds(base_addr, offset);
                 bx.load_operand(PlaceRef::new_sized(llval, layout))
             }
         }
@@ -509,14 +509,7 @@ impl<'a, 'tcx, V: CodegenObject> OperandRef<'tcx, V> {
         // Decode the discriminant (specifically if it's niche-encoded).
         match *tag_encoding {
             TagEncoding::Direct => {
-                let signed = match tag_scalar.primitive() {
-                    // We use `i1` for bytes that are always `0` or `1`,
-                    // e.g., `#[repr(i8)] enum E { A, B }`, but we can't
-                    // let LLVM interpret the `i1` as signed, because
-                    // then `i1 1` (i.e., `E::B`) is effectively `i8 -1`.
-                    Primitive::Int(_, signed) => !tag_scalar.is_bool() && signed,
-                    _ => false,
-                };
+                let signedness = tag_scalar.signedness();
                 if bx.cx().sess().opts.optimize != OptLevel::No {
                     let vals: Vec<u128> = variants
                         .iter_enumerated()
@@ -535,7 +528,7 @@ impl<'a, 'tcx, V: CodegenObject> OperandRef<'tcx, V> {
                         bx.assume(is_one);
                     }
                 }
-                bx.intcast(tag_imm, cast_to, signed)
+                bx.intcast(tag_imm, cast_to, signedness)
             }
             TagEncoding::Niche { untagged_variant, ref niche_variants, niche_start } => {
                 // Cast to an integer so we don't have to treat a pointer as a
@@ -667,7 +660,7 @@ impl<'a, 'tcx, V: CodegenObject> OperandRef<'tcx, V> {
                     let niche_end = tag_size.truncate(niche_end);
 
                     let relative_discr = bx.sub(tag, niche_start_const);
-                    let cast_tag = bx.intcast(relative_discr, cast_to, false);
+                    let cast_tag = bx.intcast(relative_discr, cast_to, Signedness::Unsigned);
                     let is_niche = if tag_range.no_unsigned_wraparound(tag_size) == Ok(true) {
                         if niche_start == tag_range.start {
                             let niche_end_const = bx.cx().const_uint_big(tag_llty, niche_end);
@@ -902,23 +895,26 @@ impl<'a, 'tcx, V: CodegenObject> OperandRefBuilder<'tcx, V> {
     }
 
     /// Replaces the current immediate value at the offset `offset`
-    /// with the value `imm`. A value must already be present.
+    /// with the value `val`. A value must already be present.
     ///
     /// This is used along with [`Self::from_existing`] to perform in-place updates
-    /// of any operand.
-    pub(super) fn update_imm(&mut self, offset: Size, imm: V) {
+    /// of any operand. Unlike `insert_imm`, this allows vector types to be inserted.
+    pub(super) fn replace(&mut self, offset: Size, rep: V) {
         let is_zero_offset = offset == Size::ZERO;
         match &mut self.val {
             OperandValueBuilder::Immediate(val @ Either::Left(_)) if is_zero_offset => {
-                *val = Either::Left(imm);
+                *val = Either::Left(rep);
             }
             OperandValueBuilder::Pair(fst @ Either::Left(_), _) if is_zero_offset => {
-                *fst = Either::Left(imm);
+                *fst = Either::Left(rep);
             }
             OperandValueBuilder::Pair(_, snd @ Either::Left(_)) if !is_zero_offset => {
-                *snd = Either::Left(imm);
+                *snd = Either::Left(rep);
             }
-            _ => bug!("Tried to update {imm:?} at offset {offset:?} of {self:?}"),
+            OperandValueBuilder::Vector(val @ Either::Left(_)) if is_zero_offset => {
+                *val = Either::Left(rep);
+            }
+            _ => bug!("Tried to update {rep:?} at offset {offset:?} of {self:?}"),
         }
     }
 

@@ -123,6 +123,10 @@ impl<I: Interner, T> Binder<I, T> {
         Binder { value: &self.value, bound_vars: self.bound_vars }
     }
 
+    pub fn as_mut(&mut self) -> Binder<I, &mut T> {
+        Binder { value: &mut self.value, bound_vars: self.bound_vars }
+    }
+
     pub fn as_deref(&self) -> Binder<I, &T::Target>
     where
         T: Deref,
@@ -1152,10 +1156,6 @@ impl<I: Interner> PlaceholderRegion<I> {
         self.bound.var()
     }
 
-    pub fn with_updated_universe(self, ui: UniverseIndex) -> Self {
-        Self { universe: ui, bound: self.bound, _tcx: PhantomData }
-    }
-
     pub fn new(ui: UniverseIndex, bound: BoundRegion<I>) -> Self {
         Self { universe: ui, bound, _tcx: PhantomData }
     }
@@ -1208,10 +1208,6 @@ impl<I: Interner> PlaceholderType<I> {
         self.bound.var
     }
 
-    pub fn with_updated_universe(self, ui: UniverseIndex) -> Self {
-        Self { universe: ui, bound: self.bound, _tcx: PhantomData }
-    }
-
     pub fn new(ui: UniverseIndex, bound: BoundTy<I>) -> Self {
         Self { universe: ui, bound, _tcx: PhantomData }
     }
@@ -1257,10 +1253,6 @@ impl<I: Interner> PlaceholderConst<I> {
 
     pub fn var(self) -> ty::BoundVar {
         self.bound.var
-    }
-
-    pub fn with_updated_universe(self, ui: UniverseIndex) -> Self {
-        Self { universe: ui, bound: self.bound, _tcx: PhantomData }
     }
 
     pub fn new(ui: UniverseIndex, bound: BoundConst<I>) -> Self {

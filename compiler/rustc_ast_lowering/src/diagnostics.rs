@@ -113,6 +113,14 @@ pub(crate) struct UnderscoreExprLhsAssign {
 }
 
 #[derive(Diagnostic)]
+#[diag("cannot take address of a temporary", code = E0745)]
+pub(crate) struct AddressOfTemporaryTaken {
+    #[primary_span]
+    #[label("temporary value")]
+    pub span: Span,
+}
+
+#[derive(Diagnostic)]
 #[diag("`await` is only allowed inside `async` functions and blocks", code = E0728)]
 pub(crate) struct AwaitOnlyInAsyncFnAndBlocks {
     #[primary_span]
@@ -126,7 +134,12 @@ pub(crate) struct AwaitOnlyInAsyncFnAndBlocks {
 #[diag("a function cannot be both `comptime` and `const`")]
 pub(crate) struct ConstComptimeFn {
     #[primary_span]
-    #[suggestion("remove the `const`", applicability = "machine-applicable", code = "")]
+    #[suggestion(
+        "remove the `const`",
+        applicability = "machine-applicable",
+        code = "",
+        style = "label"
+    )]
     #[note("`const` implies the function can be called at runtime, too")]
     pub span: Span,
     #[label("`comptime` because of this")]
@@ -621,7 +634,7 @@ pub(crate) enum ResolvingRestrictionKind {
 }
 
 impl IntoDiagArg for ResolvingRestrictionKind {
-    fn into_diag_arg(self, _: &mut Option<std::path::PathBuf>) -> DiagArgValue {
+    fn full_string(self) -> DiagArgValue {
         use std::borrow::Cow;
         match self {
             ResolvingRestrictionKind::Impl => DiagArgValue::Str(Cow::Borrowed("impl")),

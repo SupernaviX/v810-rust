@@ -1,7 +1,7 @@
 use std::cell::{Cell, RefCell, RefMut};
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, SocketAddrV4, SocketAddrV6};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic;
 use std::time::Duration;
 use std::{io, mem};
 
@@ -11,9 +11,14 @@ use rustc_const_eval::interpret::{InterpResult, interp_ok};
 use rustc_middle::throw_unsup_format;
 use rustc_target::spec::Os;
 
-use crate::shims::files::{EvalContextExt as _, FdNum, FileDescription, FileDescriptionRef};
+use crate::helpers::Flags;
+use crate::shims::files::{
+    EvalContextExt as _, FdNum, FileDescription, FileDescriptionRef, FileDescriptorFlags,
+};
 use crate::shims::unix::UnixFileDescription;
-use crate::shims::unix::socket::{EvalContextExt, UnixSocketFileDescription};
+use crate::shims::unix::socket::{
+    EvalContextExt, UnixSocketFileDescription, socket_action_deadline,
+};
 use crate::*;
 
 /// On Linux a TCP socket is initally in the TCP_CLOSE state:
@@ -84,6 +89,77 @@ impl SocketState {
     }
 }
 
+/// Helper struct which stores all TCP keepalive options which are supported
+/// by [`socket2::TcpKeepalive`]. Since it's not possible to query the values
+/// of a [`socket2::TcpKeepalive`] we need this helper.
+#[derive(Debug, Clone, Default)]
+struct TcpKeepaliveOptions {
+    /// The time after which TCP keepalive probes will be sent on idle connections (in seconds).
+    idle_time: Option<u32>,
+    /// The time interval between TCP keepalive probes if previous probes got no reply (in seconds).
+    retry_interval: Option<u32>,
+    /// The maximum number of TCP keepalive probes that will be sent before dropping a connection.
+    retries: Option<u32>,
+}
+
+impl TcpKeepaliveOptions {
+    fn into_socket2<'tcx>(&self) -> InterpResult<'tcx, socket2::TcpKeepalive> {
+        let TcpKeepaliveOptions { retries, retry_interval, idle_time } = *self;
+
+        let mut keepalive = socket2::TcpKeepalive::new();
+        if let Some(retries) = retries {
+            cfg_select! {
+                target_os = "solaris" => {
+                    let _unused = retries;
+                    throw_unsup_format!(
+                        "setsockopt: setting TCP keepalive retries is not supported on this host"
+                    );
+                }
+                _ => keepalive = keepalive.with_retries(retries),
+            }
+        }
+        if let Some(interval) = retry_interval {
+            cfg_select! {
+                target_os = "solaris" => {
+                    let _unused = interval;
+                    throw_unsup_format!(
+                        "setsockopt: setting TCP keepalive interval is not supported on this host"
+                    );
+                }
+                _ => {
+                    keepalive = keepalive.with_interval(Duration::from_secs(u64::from(interval)));
+                }
+            }
+        }
+        if let Some(time) = idle_time {
+            // Unfortunately, `with_time` exists in socket2 even on OSes where it does nothing.
+            // We therefore cannot rely on "if it builds, it works" and need to explicitly list
+            // supported OSes. All tier 2 "with host tools" OSes should be fine.
+            cfg_select! {
+                any(
+                    target_os = "linux",
+                    target_os = "android",
+                    target_os = "macos",
+                    target_os = "freebsd",
+                    target_os = "netbsd",
+                    target_os = "illumos",
+                    target_os = "solaris",
+                    target_os = "windows",
+                ) => {
+                    keepalive = keepalive.with_time(Duration::from_secs(u64::from(time)));
+                }
+                _ => {
+                    let _unused = time;
+                    throw_unsup_format!(
+                        "setsockopt: setting TCP keepalive time is not supported on this host"
+                    );
+                }
+            }
+        }
+        interp_ok(keepalive)
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct TcpSocket {
     /// Family of the socket, used to ensure socket only binds/connects to address of
@@ -111,6 +187,13 @@ pub(super) struct TcpSocket {
     /// for relative timeouts).
     /// This is ignored when the socket is non-blocking.
     write_timeout: Cell<Option<Duration>>,
+    /// TCP keepalive options of the socket. We need to manually keep track of this
+    /// since socket2 doesn't allow querying all TCP keepalive options on Windows hosts,
+    /// and since setting only one of the options without altering the
+    /// other is not portably supported either.
+    // FIXME: This is no longer needed once socket2 v0.6.8 is released.
+    // See <https://github.com/rust-lang/socket2/pull/717>.
+    keepalive: RefCell<TcpKeepaliveOptions>,
     /// State for being watched by epoll.
     watched: ReadinessWatched,
 }
@@ -143,6 +226,7 @@ impl TcpSocket {
             error: RefCell::new(None),
             read_timeout: Cell::new(None),
             write_timeout: Cell::new(None),
+            keepalive: RefCell::default(),
             watched: ReadinessWatched::default(),
         };
 
@@ -173,8 +257,8 @@ impl FileDescription for TcpSocket {
             callback!(
                 @capture<'tcx> {
                     finish: DynMachineCallback<'tcx, Result<u64, IoError>>,
-                } |this, result: Result<(u64, Option<SocketAddr>), IoError>| {
-                    finish.call(this, result.map(|(bytes, _)| bytes))
+                } |ecx, result: Result<(u64, Option<SocketAddr>), IoError>| {
+                    finish.call(ecx, result.map(|(bytes, _)| bytes))
                 }
             ),
         )
@@ -215,7 +299,7 @@ impl FileDescription for TcpSocket {
         Some(&self.watched)
     }
 
-    fn readiness(&self) -> Readiness {
+    fn readiness<'tcx>(&self, _tcx: TyCtxt<'tcx>) -> Readiness {
         *self.io_readiness.borrow()
     }
 }
@@ -233,23 +317,16 @@ impl UnixFileDescription for TcpSocket {
 
     fn set_flags<'tcx>(
         &self,
-        mut flag: i32,
+        flags: i32,
         ecx: &mut MiriInterpCx<'tcx>,
     ) -> InterpResult<'tcx, Scalar> {
-        let o_nonblock = ecx.eval_libc_i32("O_NONBLOCK");
+        let mut flags = Flags(flags);
 
         // O_NONBLOCK flag can be set / unset by user.
-        if flag & o_nonblock == o_nonblock {
-            self.is_non_block.set(true);
-            flag &= !o_nonblock;
-        } else {
-            self.is_non_block.set(false);
-        }
+        self.is_non_block.set(flags.take(ecx.eval_libc_i32("O_NONBLOCK")));
 
         // Throw error if there is any unsupported flag.
-        if flag != 0 {
-            throw_unsup_format!("fcntl: only O_NONBLOCK is supported for sockets")
-        }
+        flags.check_empty("`fcntl` on a TCP socket")?;
 
         interp_ok(Scalar::from_i32(0))
     }
@@ -418,7 +495,7 @@ impl UnixSocketFileDescription for TcpSocket {
     fn accept<'tcx>(
         self: FileDescriptionRef<Self>,
         communicate_allowed: bool,
-        is_client_sock_non_block: bool,
+        flags: i32,
         ecx: &mut MiriInterpCx<'tcx>,
         finish: DynMachineCallback<'tcx, Result<(FdNum, SocketAddr), IoError>>,
     ) -> InterpResult<'tcx> {
@@ -433,7 +510,7 @@ impl UnixSocketFileDescription for TcpSocket {
         if self.is_non_block.get() {
             // We have a non-blocking socket and thus don't want to block until
             // we can accept an incoming connection.
-            let result = ecx.try_non_block_accept(&self, is_client_sock_non_block)?;
+            let result = ecx.try_non_block_accept(&self, flags)?;
             finish.call(ecx, result)
         } else {
             // The socket is in blocking mode and thus the accept call should block
@@ -449,7 +526,7 @@ impl UnixSocketFileDescription for TcpSocket {
                 )
             }
 
-            ecx.block_for_accept(self, is_client_sock_non_block, finish)
+            ecx.block_for_accept(self, flags, finish)
         }
     }
 
@@ -608,7 +685,7 @@ impl UnixSocketFileDescription for TcpSocket {
         assert!(communicate_allowed, "cannot have `TcpSocket` with isolation enabled!");
 
         let is_non_block = is_non_block || self.is_non_block.get();
-        let deadline = ecx.action_deadline(is_non_block, self.write_timeout.get());
+        let deadline = socket_action_deadline(ecx, is_non_block, self.write_timeout.get());
 
         let socket = self;
         ecx.ensure_connected(
@@ -656,16 +733,8 @@ impl UnixSocketFileDescription for TcpSocket {
         assert!(communicate_allowed, "cannot have `TcpSocket` with isolation enabled!");
 
         let is_non_block = is_non_block || self.is_non_block.get();
-        let deadline = ecx.action_deadline(is_non_block, self.read_timeout.get());
+        let deadline = socket_action_deadline(ecx, is_non_block, self.read_timeout.get());
 
-        let finish = callback!(
-            @capture<'tcx> {
-                finish: DynMachineCallback<'tcx, Result<(u64, Option<SocketAddr>), IoError>>,
-            } |this, result: Result<u64, IoError>| {
-                // The source address of the data isn't available for stream-based sockets.
-                finish.call(this, result.map(|bytes| (bytes, None)))
-            }
-        );
         let socket = self;
         ecx.ensure_connected(
             socket.clone(),
@@ -679,7 +748,7 @@ impl UnixSocketFileDescription for TcpSocket {
                     len: u64,
                     is_peek: bool,
                     is_non_block: bool,
-                    finish: DynMachineCallback<'tcx, Result<u64, IoError>>,
+                    finish: DynMachineCallback<'tcx, Result<(u64, Option<SocketAddr>), IoError>>,
                 } |ecx, result: Result<(), ()>| {
                     if result.is_err() {
                         return finish.call(ecx, Err(LibcError("ENOTCONN")))
@@ -689,11 +758,18 @@ impl UnixSocketFileDescription for TcpSocket {
                         // We have a non-blocking operation or a non-blocking socket and
                         // thus don't want to block until we can receive.
                         let result = ecx.try_non_block_recv(&socket, ptr, len, is_peek)?;
-                        finish.call(ecx, result)
+                        finish.call(ecx, result.map(|bytes| (bytes, /* source_addr */ None)))
                     } else {
                         // The socket is in blocking mode and thus the receive call should block
                         // until we can receive some bytes from the socket or the timeout exceeded.
-                        ecx.block_for_recv(socket, deadline, ptr, len, is_peek, finish)
+                        ecx.block_for_recv(socket, deadline, ptr, len, is_peek, callback!(
+                            @capture<'tcx> {
+                                finish: DynMachineCallback<'tcx, Result<(u64, Option<SocketAddr>), IoError>>,
+                            } |ecx, result: Result<u64, IoError>| {
+                                // The source address of the data isn't available for stream-based sockets.
+                                finish.call(ecx, result.map(|bytes| (bytes, /* source_addr */ None)))
+                            }
+                        ))
                     }
                 }
             ),
@@ -711,11 +787,19 @@ impl UnixSocketFileDescription for TcpSocket {
         if level == ecx.eval_libc_i32("SOL_SOCKET") {
             return ecx.set_generic_socket_option(option, value_ptr, value_len, self);
         } else if level == ecx.eval_libc_i32("IPPROTO_IP") {
-            return ecx.set_ip_socket_option(
+            return ecx.set_ipv4_socket_option(
                 option,
                 value_ptr,
                 value_len,
                 self.state.borrow().as_socket_ref(),
+            );
+        } else if level == ecx.eval_libc_i32("IPPROTO_IPV6") {
+            return ecx.set_ipv6_socket_option(
+                option,
+                value_ptr,
+                value_len,
+                self.state.borrow().as_socket_ref(),
+                /* supports_multicast */ false,
             );
         } else if level == ecx.eval_libc_i32("IPPROTO_TCP") {
             return ecx.set_tcp_socket_option(
@@ -723,12 +807,13 @@ impl UnixSocketFileDescription for TcpSocket {
                 value_ptr,
                 value_len,
                 self.state.borrow().as_socket_ref(),
+                &self.keepalive,
             );
         }
 
         throw_unsup_format!(
-            "setsockopt: level {level:#x} is unsupported, only SOL_SOCKET, IPPROTO_IP \
-           and IPPROTO_TCP are allowed"
+            "setsockopt: level {level:#x} is unsupported, only SOL_SOCKET, IPPROTO_IP, \
+           IPPROTO_IPV6 and IPPROTO_TCP are allowed"
         );
     }
 
@@ -741,13 +826,19 @@ impl UnixSocketFileDescription for TcpSocket {
         if level == ecx.eval_libc_i32("SOL_SOCKET") {
             ecx.get_generic_socket_option(option, self)
         } else if level == ecx.eval_libc_i32("IPPROTO_IP") {
-            ecx.get_ip_socket_option(option, self.state.borrow().as_socket_ref())
+            ecx.get_ipv4_socket_option(option, self.state.borrow().as_socket_ref())
+        } else if level == ecx.eval_libc_i32("IPPROTO_IPV6") {
+            ecx.get_ipv6_socket_option(
+                option,
+                self.state.borrow().as_socket_ref(),
+                /* supports_multicast */ false,
+            )
         } else if level == ecx.eval_libc_i32("IPPROTO_TCP") {
-            ecx.get_tcp_socket_option(option, self.state.borrow().as_socket_ref())
+            ecx.get_tcp_socket_option(option, self.state.borrow().as_socket_ref(), &self.keepalive)
         } else {
             throw_unsup_format!(
-                "getsockopt: level {level:#x} is unsupported, only SOL_SOCKET, IPPROTO_IP \
-               and IPPROTO_TCP are allowed"
+                "getsockopt: level {level:#x} is unsupported, only SOL_SOCKET, IPPROTO_IP, \
+               IPPROTO_IPV6 and IPPROTO_TCP are allowed"
             )
         }
     }
@@ -789,8 +880,8 @@ impl UnixSocketFileDescription for TcpSocket {
             // This is problematic because UNIX targets could expect a real local address even
             // for a connecting non-blocking socket.
 
-            static DEDUP: AtomicBool = AtomicBool::new(false);
-            if !DEDUP.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            static DEDUP: atomic::AtomicBool = atomic::AtomicBool::new(false);
+            if !DEDUP.swap(true, atomic::Ordering::Relaxed) {
                 ecx.emit_diagnostic(NonHaltingDiagnostic::ConnectingSocketGetsockname);
             }
         }
@@ -938,28 +1029,6 @@ impl UnixSocketFileDescription for TcpSocket {
 
 impl<'tcx> EvalContextPrivExt<'tcx> for crate::MiriInterpCx<'tcx> {}
 trait EvalContextPrivExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
-    /// Get the deadline for an action (e.g. reading or writing).
-    /// When `is_non_block` is [`true`], the returned deadline is "now", i.e.,
-    /// we wake up immediately if the action cannot be completed.
-    /// If `action_timeout` is `Some(duration)`, the returned deadline is in the
-    /// future be the specified `duration`. Otherwise, no deadline ([`None`]) is
-    /// returned, indicating that the action can block indefinitely.
-    fn action_deadline(
-        &self,
-        is_non_block: bool,
-        action_timeout: Option<Duration>,
-    ) -> Option<Deadline> {
-        let this = self.eval_context_ref();
-
-        if is_non_block {
-            // Non-blocking sockets always have a zero timeout.
-            Some(this.machine.monotonic_clock.now().into())
-        } else {
-            action_timeout
-                .map(|duration| this.machine.monotonic_clock.now().add_lossy(duration).into())
-        }
-    }
-
     /// Block the thread until there's an incoming connection or an error occurred.
     /// After a successful accept, `finish` is called with a tuple containing the
     /// file descriptor of the peer socket and it's address.
@@ -971,20 +1040,20 @@ trait EvalContextPrivExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
     fn block_for_accept(
         &mut self,
         socket: FileDescriptionRef<TcpSocket>,
-        is_client_sock_nonblock: bool,
+        flags: i32,
         finish: DynMachineCallback<'tcx, Result<(FdNum, SocketAddr), IoError>>,
     ) -> InterpResult<'tcx> {
-        let this = self.eval_context_mut();
+        let ecx = self.eval_context_mut();
         // Since the callback holds a strong reference to the socket, the file description
         // won't be closed as long as some thread is blocked on it. While this reflects
         // what Linux does, for other Unix systems this might differ from the native behavior.
-        this.block_thread_for_io(
+        ecx.block_thread_for_io(
             socket.clone(),
             BlockingIoInterest::Read,
             /* deadline */ None,
             callback!(@capture<'tcx> {
                 socket: FileDescriptionRef<TcpSocket>,
-                is_client_sock_nonblock: bool,
+                flags: i32,
                 finish: DynMachineCallback<'tcx, Result<(FdNum, SocketAddr), IoError>>,
             } |ecx, kind: UnblockKind| {
                 // Remove the blocking I/O interest for unblocking this thread.
@@ -996,11 +1065,11 @@ trait EvalContextPrivExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
                     UnblockKind::TimedOut => return finish.call(ecx, Err(LibcError("EWOULDBLOCK")))
                 }
 
-                match ecx.try_non_block_accept(&socket, is_client_sock_nonblock)? {
+                match ecx.try_non_block_accept(&socket, flags)? {
                     Ok((sockfd, addr)) => finish.call(ecx, Ok((sockfd, addr))),
                     Err(IoError::HostError(e)) if e.kind() == io::ErrorKind::WouldBlock => {
                         // We need to block the thread again as it would still block.
-                        ecx.block_for_accept(socket, is_client_sock_nonblock, finish)
+                        ecx.block_for_accept(socket, flags, finish)
                     }
                     Err(e) => finish.call(ecx, Err(e)),
                 }
@@ -1017,9 +1086,9 @@ trait EvalContextPrivExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
     fn try_non_block_accept(
         &mut self,
         socket: &FileDescriptionRef<TcpSocket>,
-        is_client_sock_nonblock: bool,
+        flags: i32,
     ) -> InterpResult<'tcx, Result<(FdNum, SocketAddr), IoError>> {
-        let this = self.eval_context_mut();
+        let ecx = self.eval_context_mut();
 
         let state = socket.state.borrow();
         let SocketState::Listening(listener) = &*state else {
@@ -1033,19 +1102,34 @@ trait EvalContextPrivExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 // We know that the source is not readable so we need to update its readiness.
                 socket.io_readiness.borrow_mut().readable = false;
-                this.update_fd_readiness(socket.clone(), ReadinessUpdateFlags::DEFAULT)?;
+                ecx.update_fd_readiness(socket.clone(), ReadinessUpdateFlags::DEFAULT)?;
 
                 return interp_ok(Err(IoError::HostError(e)));
             }
             Err(e) => return interp_ok(Err(IoError::HostError(e))),
         };
 
+        // Interpret the flags.
+        let mut is_client_sock_nonblock = false;
+        let mut is_cloexec = false;
+        let mut flags = Flags(flags);
+        if matches!(
+            ecx.tcx.sess.target.os,
+            Os::Linux | Os::Android | Os::FreeBsd | Os::Solaris | Os::Illumos
+        ) {
+            // SOCK_NONBLOCK and SOCK_CLOEXEC only exist on Linux, Android, FreeBSD,
+            // Solaris, and Illumos targets.
+            is_client_sock_nonblock = flags.take(ecx.eval_libc_i32("SOCK_NONBLOCK"));
+            is_cloexec = flags.take(ecx.eval_libc_i32("SOCK_CLOEXEC"));
+        }
+        flags.check_empty("`accept4`")?;
+
         let family = match addr {
             SocketAddr::V4(_) => socket2::Domain::IPV4,
             SocketAddr::V6(_) => socket2::Domain::IPV6,
         };
 
-        let fd = this.machine.fds.new_ref(TcpSocket {
+        let fd = ecx.machine.fds.new_ref(TcpSocket {
             family,
             state: RefCell::new(SocketState::Connected(stream)),
             is_non_block: Cell::new(is_client_sock_nonblock),
@@ -1055,12 +1139,13 @@ trait EvalContextPrivExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
             error: RefCell::new(None),
             read_timeout: Cell::new(None),
             write_timeout: Cell::new(None),
+            keepalive: RefCell::default(),
             watched: ReadinessWatched::default(),
         });
         // Register the socket to the blocking I/O manager because
         // there is an associated host socket.
-        this.machine.blocking_io.register(fd.clone());
-        let Some(sockfd) = this.machine.fds.insert(fd) else {
+        ecx.machine.blocking_io.register(fd.clone());
+        let Some(sockfd) = ecx.machine.fds.insert(fd, FileDescriptorFlags { is_cloexec }) else {
             return interp_ok(Err(LibcError("EMFILE")));
         };
         interp_ok(Ok((sockfd, addr)))
@@ -1081,11 +1166,11 @@ trait EvalContextPrivExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         length: u64,
         finish: DynMachineCallback<'tcx, Result<u64, IoError>>,
     ) -> InterpResult<'tcx> {
-        let this = self.eval_context_mut();
+        let ecx = self.eval_context_mut();
         // Since the callback holds a strong reference to the socket, the file description
         // won't be closed as long as some thread is blocked on it. While this reflects
         // what Linux does, for other Unix systems this might differ from the native behavior.
-        this.block_thread_for_io(
+        ecx.block_thread_for_io(
             socket.clone(),
             BlockingIoInterest::Write,
             deadline.clone(),
@@ -1126,7 +1211,7 @@ trait EvalContextPrivExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         buffer_ptr: Pointer,
         length: u64,
     ) -> InterpResult<'tcx, Result<u64, IoError>> {
-        let this = self.eval_context_mut();
+        let ecx = self.eval_context_mut();
 
         let mut state = socket.state.borrow_mut();
         let SocketState::Connected(stream) = &mut *state else {
@@ -1134,7 +1219,7 @@ trait EvalContextPrivExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         };
 
         // This is a *non-blocking* write.
-        let result = this.write_to_host(buffer_ptr, length, |buf| stream.write(buf))?;
+        let result = ecx.write_to_host(buffer_ptr, length, |buf| stream.write(buf))?;
 
         drop(state);
 
@@ -1149,7 +1234,7 @@ trait EvalContextPrivExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
             {
                 // We know that the source is not writable so we need to update its readiness.
                 socket.io_readiness.borrow_mut().writable = false;
-                this.update_fd_readiness(socket.clone(), ReadinessUpdateFlags::DEFAULT)?;
+                ecx.update_fd_readiness(socket.clone(), ReadinessUpdateFlags::DEFAULT)?;
 
                 // On Windows hosts, `send` can return WSAENOTCONN where EAGAIN or EWOULDBLOCK
                 // would be returned on UNIX-like systems. We thus remap this error to an EWOULDBLOCK.
@@ -1179,7 +1264,7 @@ trait EvalContextPrivExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
                     target_os = "watchos",
                 )) {
                     socket.io_readiness.borrow_mut().writable = false;
-                    this.update_fd_readiness(socket.clone(), ReadinessUpdateFlags::DEFAULT)?;
+                    ecx.update_fd_readiness(socket.clone(), ReadinessUpdateFlags::DEFAULT)?;
                 } else {
                     // On hosts which don't use the `epoll` or `kqueue` backends, a short write
                     // doesn't imply a full write buffer. However, the target we are emulating might
@@ -1190,7 +1275,7 @@ trait EvalContextPrivExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
                     // This results in an unrealistic execution but we don't have another way of
                     // finding out whether the write buffer is full. The "default case" of linux
                     // host and linux target isn't affected by this.
-                    this.update_fd_readiness(socket.clone(), ReadinessUpdateFlags::FORCE_EDGE)?;
+                    ecx.update_fd_readiness(socket.clone(), ReadinessUpdateFlags::FORCE_EDGE)?;
                 }
                 interp_ok(result)
             }
@@ -1214,11 +1299,11 @@ trait EvalContextPrivExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         should_peek: bool,
         finish: DynMachineCallback<'tcx, Result<u64, IoError>>,
     ) -> InterpResult<'tcx> {
-        let this = self.eval_context_mut();
+        let ecx = self.eval_context_mut();
         // Since the callback holds a strong reference to the socket, the file description
         // won't be closed as long as some thread is blocked on it. While this reflects
         // what Linux does, for other Unix systems this might differ from the native behavior.
-        this.block_thread_for_io(
+        ecx.block_thread_for_io(
             socket.clone(),
             BlockingIoInterest::Read,
             deadline.clone(),
@@ -1261,7 +1346,7 @@ trait EvalContextPrivExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         length: u64,
         should_peek: bool,
     ) -> InterpResult<'tcx, Result<u64, IoError>> {
-        let this = self.eval_context_mut();
+        let ecx = self.eval_context_mut();
 
         let mut state = socket.state.borrow_mut();
         let SocketState::Connected(stream) = &mut *state else {
@@ -1269,7 +1354,7 @@ trait EvalContextPrivExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         };
 
         // This is a *non-blocking* read/peek.
-        let result = this.read_from_host(buffer_ptr, length, |buf| {
+        let result = ecx.read_from_host(buffer_ptr, length, |buf| {
             if should_peek { stream.peek(buf) } else { stream.read(buf) }
         })?;
 
@@ -1281,7 +1366,7 @@ trait EvalContextPrivExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
             {
                 // We know that the source is not readable so we need to update its readiness.
                 socket.io_readiness.borrow_mut().readable = false;
-                this.update_fd_readiness(socket.clone(), ReadinessUpdateFlags::DEFAULT)?;
+                ecx.update_fd_readiness(socket.clone(), ReadinessUpdateFlags::DEFAULT)?;
 
                 // On Windows hosts, `recv` can return WSAENOTCONN where EAGAIN or EWOULDBLOCK
                 // would be returned on UNIX-like systems. We thus remap this error to an EWOULDBLOCK.
@@ -1320,7 +1405,7 @@ trait EvalContextPrivExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
                     target_os = "watchos",
                 )) {
                     socket.io_readiness.borrow_mut().readable = false;
-                    this.update_fd_readiness(socket.clone(), ReadinessUpdateFlags::DEFAULT)?;
+                    ecx.update_fd_readiness(socket.clone(), ReadinessUpdateFlags::DEFAULT)?;
                 } else {
                     // On hosts which don't use the `epoll` or `kqueue` backends, a short read
                     // doesn't imply an empty read buffer. However, the target we are emulating
@@ -1331,7 +1416,7 @@ trait EvalContextPrivExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
                     // This results in an unrealistic execution but we don't have another way of
                     // finding out whether the read buffer is empty. The "default case" of linux
                     // host and linux target isn't affected by this.
-                    this.update_fd_readiness(socket.clone(), ReadinessUpdateFlags::FORCE_EDGE)?;
+                    ecx.update_fd_readiness(socket.clone(), ReadinessUpdateFlags::FORCE_EDGE)?;
                 }
                 interp_ok(result)
             }
@@ -1358,19 +1443,19 @@ trait EvalContextPrivExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         foreign_name: &'static str,
         action: DynMachineCallback<'tcx, Result<(), ()>>,
     ) -> InterpResult<'tcx> {
-        let this = self.eval_context_mut();
+        let ecx = self.eval_context_mut();
 
         let state = socket.state.borrow();
         match &*state {
             SocketState::Connecting(_) => { /* fall-through to below */ }
             SocketState::Connected(_) => {
                 drop(state);
-                return action.call(this, Ok(()));
+                return action.call(ecx, Ok(()));
             }
             _ => {
                 drop(state);
-                this.ensure_not_failed(&socket, foreign_name)?;
-                return action.call(this, Err(()));
+                ecx.ensure_not_failed(&socket, foreign_name)?;
+                return action.call(ecx, Err(()));
             }
         };
 
@@ -1379,7 +1464,7 @@ trait EvalContextPrivExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         // We're currently connecting. Since the underlying mio socket is non-blocking,
         // the only way to determine whether we are done connecting is by polling.
 
-        this.block_thread_for_io(
+        ecx.block_thread_for_io(
             socket.clone(),
             BlockingIoInterest::Write,
             deadline,
@@ -1511,6 +1596,175 @@ trait EvalContextPrivExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
             };
             *state = SocketState::ConnectionFailed(stream);
         }
+    }
+
+    /// Set the `option` socket option on level IPPROTO_TCP for `socket`.
+    /// `value_ptr` points to the new value of the socket option, and `value_len`
+    /// contains the amount of bytes the value uses at `value_ptr`.
+    /// `socket` is a [`socket2::SockRef`] to the underlying host socket of
+    /// the shimmed socket.
+    /// `keepalive` contains the keepalive options of the TCP socket.
+    fn set_tcp_socket_option(
+        &self,
+        option: i32,
+        value_ptr: Pointer,
+        value_len: u64,
+        socket: socket2::SockRef<'_>,
+        keepalive: &RefCell<TcpKeepaliveOptions>,
+    ) -> InterpResult<'tcx, Result<(), IoError>> {
+        let ecx = self.eval_context_ref();
+
+        let opt_tcp_nodelay = ecx.eval_libc_i32("TCP_NODELAY");
+        let opt_tcp_keepidle = if matches!(ecx.tcx.sess.target.os, Os::MacOs) {
+            // On macOS, the socket option is called TCP_KEEPALIVE instead of TCP_KEEPIDLE.
+            ecx.eval_libc_i32("TCP_KEEPALIVE")
+        } else {
+            ecx.eval_libc_i32("TCP_KEEPIDLE")
+        };
+        let opt_tcp_keepintvl = ecx.eval_libc_i32("TCP_KEEPINTVL");
+        let opt_tcp_keepcnt = ecx.eval_libc_i32("TCP_KEEPCNT");
+
+        if matches!(ecx.tcx.sess.target.os, Os::Linux | Os::Android) {
+            let opt_so_quickack = ecx.eval_libc_i32("TCP_QUICKACK");
+
+            if option == opt_so_quickack {
+                cfg_select! {
+                    target_os = "linux" => {{
+                        if value_len != 4 {
+                            // Option value should be C-int which is usually 4 bytes.
+                            return interp_ok(Err(LibcError("EINVAL")));
+                        }
+                        let option_value = ecx.ptr_to_mplace(value_ptr, ecx.machine.layouts.i32);
+                        let quickack = ecx.read_scalar(&option_value)?.to_i32()? != 0;
+
+                        return interp_ok(
+                            socket.set_tcp_quickack(quickack).map_err(IoError::HostError),
+                        );
+                    }},
+                    _ => {
+                        throw_unsup_format!(
+                            "setsockopt: option TCP_QUICKACK is only supported on Linux hosts"
+                        )
+                    }
+                }
+            }
+        }
+
+        if option == opt_tcp_nodelay {
+            if value_len != 4 {
+                // Option value should be C-int which is usually 4 bytes.
+                return interp_ok(Err(LibcError("EINVAL")));
+            }
+            let option_value = ecx.ptr_to_mplace(value_ptr, ecx.machine.layouts.i32);
+            let nodelay = ecx.read_scalar(&option_value)?.to_i32()? != 0;
+
+            return interp_ok(socket.set_tcp_nodelay(nodelay).map_err(IoError::HostError));
+        } else if option == opt_tcp_keepidle
+            || option == opt_tcp_keepintvl
+            || option == opt_tcp_keepcnt
+        {
+            let option_value = ecx.ptr_to_mplace(value_ptr, ecx.machine.layouts.i32);
+            let value = ecx.read_scalar(&option_value)?.to_u32()?;
+            let mut keepalive = keepalive.borrow_mut();
+
+            if option == opt_tcp_keepidle {
+                keepalive.idle_time.replace(value);
+            } else if option == opt_tcp_keepintvl {
+                keepalive.retry_interval.replace(value);
+            } else if option == opt_tcp_keepcnt {
+                keepalive.retries.replace(value);
+            } else {
+                unreachable!()
+            };
+
+            return interp_ok(
+                socket.set_tcp_keepalive(&keepalive.into_socket2()?).map_err(IoError::HostError),
+            );
+        }
+
+        throw_unsup_format!("setsockopt: option {option:#x} is unsupported for level IPPROTO_TCP");
+    }
+
+    /// Get the `option` socket option on level IPPROTO_TCP for `socket`.
+    /// `socket` is a [`socket2::SockRef`] to the underlying host socket of
+    /// the shimmed socket.
+    /// `keepalive` contains the keepalive options of the TCP socket.
+    fn get_tcp_socket_option(
+        &mut self,
+        option: i32,
+        socket: socket2::SockRef<'_>,
+        keepalive: &RefCell<TcpKeepaliveOptions>,
+    ) -> InterpResult<'tcx, Result<MPlaceTy<'tcx>, IoError>> {
+        let ecx = self.eval_context_mut();
+
+        let opt_tcp_nodelay = ecx.eval_libc_i32("TCP_NODELAY");
+        let opt_tcp_keepidle = if matches!(ecx.tcx.sess.target.os, Os::MacOs) {
+            // On macOS, the socket option is called TCP_KEEPALIVE instead of TCP_KEEPIDLE.
+            ecx.eval_libc_i32("TCP_KEEPALIVE")
+        } else {
+            ecx.eval_libc_i32("TCP_KEEPIDLE")
+        };
+        let opt_tcp_keepintvl = ecx.eval_libc_i32("TCP_KEEPINTVL");
+        let opt_tcp_keepcnt = ecx.eval_libc_i32("TCP_KEEPCNT");
+
+        if matches!(ecx.tcx.sess.target.os, Os::Linux | Os::Android) {
+            let opt_so_quickack = ecx.eval_libc_i32("TCP_QUICKACK");
+
+            if option == opt_so_quickack {
+                cfg_select! {
+                    target_os = "linux" => {{
+                        let quickack = match socket.tcp_quickack() {
+                            Ok(quickack) => quickack,
+                            Err(e) => return interp_ok(Err(IoError::HostError(e))),
+                        };
+
+                        // Allocate new buffer on the stack with the `i32` layout.
+                        let value_buffer =
+                            ecx.allocate(ecx.machine.layouts.i32, MemoryKind::Stack)?;
+                        ecx.write_int(i32::from(quickack), &value_buffer)?;
+                        return interp_ok(Ok(value_buffer));
+                    }},
+                    _ => {
+                        throw_unsup_format!(
+                            "getsockopt: option TCP_QUICKACK is only supported on Linux hosts"
+                        )
+                    }
+                };
+            }
+        }
+
+        if option == opt_tcp_nodelay {
+            let nodelay = match socket.tcp_nodelay() {
+                Ok(nodelay) => nodelay,
+                Err(e) => return interp_ok(Err(IoError::HostError(e))),
+            };
+
+            // Allocate new buffer on the stack with the `i32` layout.
+            let value_buffer = ecx.allocate(ecx.machine.layouts.i32, MemoryKind::Stack)?;
+            ecx.write_int(i32::from(nodelay), &value_buffer)?;
+            return interp_ok(Ok(value_buffer));
+        } else if option == opt_tcp_keepidle
+            || option == opt_tcp_keepintvl
+            || option == opt_tcp_keepcnt
+        {
+            let keepalive = keepalive.borrow();
+            let val = if option == opt_tcp_keepidle {
+                keepalive.idle_time.unwrap_or(0)
+            } else if option == opt_tcp_keepintvl {
+                keepalive.retry_interval.unwrap_or(0)
+            } else if option == opt_tcp_keepcnt {
+                keepalive.retries.unwrap_or(0)
+            } else {
+                unreachable!()
+            };
+
+            // Allocate new buffer on the stack with the `u32` layout.
+            let value_buffer = ecx.allocate(ecx.machine.layouts.u32, MemoryKind::Stack)?;
+            ecx.write_int(val, &value_buffer)?;
+            return interp_ok(Ok(value_buffer));
+        }
+
+        throw_unsup_format!("getsockopt: option {option:#x} is unsupported for level IPPROTO_TCP");
     }
 }
 

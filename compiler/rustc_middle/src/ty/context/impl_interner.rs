@@ -10,6 +10,7 @@ use rustc_hir::def::{CtorKind, DefKind};
 use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_span::{DUMMY_SP, Span, Symbol, bug};
 use rustc_type_ir::lang_items::{SolverAdtLangItem, SolverProjectionLangItem, SolverTraitLangItem};
+use rustc_type_ir::predicates::Predicate;
 use rustc_type_ir::solve::CanonicalInputData;
 use rustc_type_ir::{
     BoundVar, CollectAndApply, DebruijnIndex, IncludeSizedImplicitBounds, Interner, RegionVid,
@@ -24,8 +25,8 @@ use crate::traits::solve::{
     self, CanonicalInput, ExternalConstraints, ExternalConstraintsData, QueryResult, inspect,
 };
 use crate::ty::{
-    self, BoundRegion, Clause, Const, List, ParamTy, Pattern, PolyExistentialPredicate, Predicate,
-    Region, RegionKind, RequiredDepth, Ty, TyCtxt,
+    self, BoundRegion, Const, List, ParamTy, Pattern, PolyExistentialPredicate, Region, RegionKind,
+    RequiredDepth, Ty, TyCtxt,
 };
 
 #[allow(rustc::usage_of_ty_tykind)]
@@ -60,6 +61,7 @@ impl<'tcx> Interner for TyCtxt<'tcx> {
     type InherentAssocConstId = DefId;
     type InherentAssocTermId = DefId;
     type Span = Span;
+    type ObligationCause = crate::traits::ObligationCause<'tcx>;
 
     type GenericArgs = ty::GenericArgs<'tcx>;
 
@@ -124,16 +126,23 @@ impl<'tcx> Interner for TyCtxt<'tcx> {
     type Scalar = Scalar;
     type InternedRegionKind = Interned<'tcx, ty::RegionKind<'tcx>>;
     type InternedConstKind = Interned<'tcx, WithCachedTypeInfo<ty::ConstKind<'tcx>>>;
+    type InternedPredicateKind =
+        Interned<'tcx, WithCachedTypeInfo<ty::Binder<'tcx, ty::PredicateKind<'tcx>>>>;
     type EarlyParamRegion = ty::EarlyParamRegion;
     type LateParamRegionKind = ty::LateParamRegionKind;
 
     type RegionAssumptions = &'tcx ty::List<ty::ArgOutlivesClause<'tcx>>;
 
     type ParamEnv = ty::ParamEnv<'tcx>;
-    type Predicate = Predicate<'tcx>;
 
-    type Clause = Clause<'tcx>;
     type Clauses = ty::Clauses<'tcx>;
+
+    fn intern_predicate(
+        self,
+        predicate: ty::Binder<'tcx, ty::PredicateKind<'tcx>>,
+    ) -> Predicate<Self> {
+        self.interners.intern_predicate(predicate)
+    }
 
     type Tracked<T: fmt::Debug + Clone> = WithDepNode<T>;
     fn mk_tracked<T: fmt::Debug + Clone>(
@@ -347,8 +356,16 @@ impl<'tcx> Interner for TyCtxt<'tcx> {
         self.features()
     }
 
-    fn assumptions_on_binders(self) -> bool {
-        self.assumptions_on_binders()
+    fn assumptions_on_binders_any(self) -> bool {
+        self.assumptions_on_binders_any()
+    }
+
+    fn assumptions_on_binders_full(self) -> bool {
+        self.assumptions_on_binders_full()
+    }
+
+    fn assumptions_on_binders_min_coroutines(self) -> bool {
+        self.assumptions_on_binders_min_coroutines()
     }
 
     fn renormalize_rigid_aliases(self) -> bool {
@@ -558,9 +575,9 @@ impl<'tcx> Interner for TyCtxt<'tcx> {
             .map(|assoc_item| assoc_item.def_id)
     }
 
-    // This signature is a bit different from `TyCtxt::for_each_relevant_impl`.
+    // This signature is a bit different from `TyCtxt::for_each_impl_reject_via_simplified_self_ty`.
     // While rustc only needs self_ty, rust-analyzer's impl needs to use all the args.
-    fn for_each_relevant_impl<R: VisitorResult>(
+    fn for_each_impl_reject_via_simplified_self_ty<R: VisitorResult>(
         self,
         trait_ref: ty::TraitRef<'tcx>,
         f: impl FnMut(DefId) -> R,
@@ -570,8 +587,27 @@ impl<'tcx> Interner for TyCtxt<'tcx> {
             !matches!(self_ty.kind(), ty::Infer(ty::TyVar(_)) | ty::Param(_) | ty::Bound(_, _)),
             "we should not have them as self ty in the next solver"
         );
-        TyCtxt::for_each_relevant_impl(self, trait_ref.def_id, self_ty, f)
+        TyCtxt::for_each_impl_reject_via_simplified_self_ty(self, trait_ref.def_id, self_ty, f)
     }
+
+    fn for_each_impl_reject_via_simplified_and_ground_self_ty<R: VisitorResult>(
+        self,
+        trait_ref: ty::TraitRef<'tcx>,
+        f: impl FnMut(DefId) -> R,
+    ) -> R {
+        let self_ty = trait_ref.args.type_at(0);
+        debug_assert!(
+            !matches!(self_ty.kind(), ty::Infer(ty::TyVar(_)) | ty::Param(_) | ty::Bound(_, _)),
+            "we should not have them as self ty in the next solver"
+        );
+        TyCtxt::for_each_impl_reject_via_simplified_and_ground_self_ty(
+            self,
+            trait_ref.def_id,
+            self_ty,
+            f,
+        )
+    }
+
     fn for_each_blanket_impl<R: VisitorResult>(
         self,
         trait_def_id: DefId,
@@ -807,6 +843,7 @@ bidirectional_lang_item_map! {
     CoroutineYield,
     FieldBase,
     FieldType,
+    FnStaticFnPtr,
     FutureOutput,
     Metadata,
 // tidy-alphabetical-end
@@ -836,15 +873,18 @@ bidirectional_lang_item_map! {
     Clone,
     Copy,
     Coroutine,
+    Debug,
     Destruct,
     DiscriminantKind,
     Drop,
+    Eq,
     Field,
     Fn,
     FnAddrTrait,
     FnMut,
     FnOnce,
     FnPtrTrait,
+    FnStaticTrait,
     Freeze,
     FusedIterator,
     Future,
@@ -853,7 +893,9 @@ bidirectional_lang_item_map! {
     Move,
     PointeeSized,
     PointeeTrait,
+    Send,
     Sized,
+    Sync,
     TransmuteTrait,
     TrivialClone,
     TryAsDyn,
@@ -861,4 +903,16 @@ bidirectional_lang_item_map! {
     Unpin,
     Unsize,
 // tidy-alphabetical-end
+}
+
+impl<'tcx> rustc_type_ir::inherent::ObligationCause<TyCtxt<'tcx>>
+    for crate::traits::ObligationCause<'tcx>
+{
+    fn misc(span: Span, body_def_id: LocalDefId) -> Self {
+        crate::traits::ObligationCause::misc(span, body_def_id)
+    }
+
+    fn debug_with_internals() -> bool {
+        ty::tls::with(|tcx| tcx.sess.verbose_internals())
+    }
 }

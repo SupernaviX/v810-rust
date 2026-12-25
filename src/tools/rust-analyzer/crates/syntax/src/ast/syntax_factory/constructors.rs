@@ -95,6 +95,7 @@ impl SyntaxFactory {
         ast
     }
 
+    /// Returns `None` if `bounds` is empty
     pub fn type_bound_list(
         &self,
         bounds: impl IntoIterator<Item = ast::TypeBound>,
@@ -560,6 +561,7 @@ impl SyntaxFactory {
         ast
     }
 
+    // FIXME: exists make.expr_bin
     pub fn expr_bin_op(&self, lhs: ast::Expr, op: ast::BinaryOp, rhs: ast::Expr) -> ast::Expr {
         let ast::Expr::BinExpr(ast) = make::expr_bin_op(lhs.clone(), op, rhs.clone()) else {
             unreachable!()

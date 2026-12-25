@@ -8,6 +8,7 @@ extern crate rustc_hir;
 #[macro_use]
 extern crate rustc_lint;
 extern crate rustc_middle;
+extern crate rustc_span;
 use clippy_utils::extract_msrv_attr;
 use clippy_utils::msrvs::MsrvStack;
 use rustc_hir::Expr;
@@ -16,7 +17,7 @@ use rustc_lint::{EarlyContext, EarlyLintPass, LateContext, LateLintPass};
 declare_lint! {
     pub TEST_LINT,
     Warn,
-    ""
+    "",
 }
 
 struct Pass {

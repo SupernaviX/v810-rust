@@ -20,7 +20,6 @@ pub(crate) fn opts(endian: Endian) -> TargetOptions {
         //   BPF_PROG_LOAD and not all BPF libraries do that yet
         merge_functions: MergeFunctions::Disabled,
         obj_is_bitcode: true,
-        singlethread: true,
         // Atomic loads and stores up to 64 bits are supported from CPU v4.
         min_atomic_width: Some(8),
         max_atomic_width: Some(64),
@@ -42,6 +41,6 @@ pub(crate) fn opts(endian: Endian) -> TargetOptions {
             ("v3".into(), (8, 0)),
             ("generic".into(), (8, 0)), // generic == v3
         ]),
-        ..Default::default()
+        ..
     }
 }

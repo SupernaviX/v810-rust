@@ -5,7 +5,7 @@ use std::assert_matches;
 use std::borrow::Cow;
 
 use either::{Left, Right};
-use rustc_abi::{self as abi, ExternAbi, FieldIdx, Integer, VariantIdx};
+use rustc_abi::{self as abi, ExternAbi, FieldIdx, Integer, Signedness, VariantIdx};
 use rustc_attr_ir::find_attr;
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir;
@@ -71,51 +71,6 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
         })
     }
 
-    /// Returns whether the given type has trivial ABI.
-    fn has_trivial_abi(&self, layout: TyAndLayout<'tcx>) -> InterpResult<'tcx, bool> {
-        if !layout.is_1zst() {
-            return interp_ok(false);
-        }
-        match *layout.ty.kind() {
-            // Trivially trivial-ABI types (because Rust makes no promises about their ABI).
-            ty::Tuple(..)
-            | ty::Never
-            | ty::FnDef(..)
-            | ty::Closure(..)
-            | ty::Coroutine(..)
-            | ty::CoroutineClosure(..) => interp_ok(true),
-
-            ty::Array(elem, _len) => {
-                // 0-length arrays are in general *not* okay, but arrays of trivial-ABI types are.
-                self.has_trivial_abi(self.layout_of(elem)?)
-            }
-            ty::Adt(adt_def, _args) => {
-                if adt_def.repr().transparent() {
-                    // All fields must have trivial ABI.
-                    (0..layout.fields.count()).try_fold(true, |acc, idx| {
-                        interp_ok(acc && self.has_trivial_abi(layout.field(self, idx))?)
-                    })
-                } else if adt_def.repr().c() {
-                    interp_ok(false)
-                } else {
-                    // Can't be SIMD or Scalable (since this is a 1-ZST); only Rust is left.
-                    assert!(adt_def.repr().rust());
-                    interp_ok(true)
-                }
-            }
-            // Types that are considered transparent in `unfold_transparent` should also act
-            // like transparent types here.
-            ty::Pat(base, _) => self.has_trivial_abi(self.layout_of(base)?),
-            ty::UnsafeBinder(bound_ty) => {
-                let ty = self.tcx.instantiate_bound_regions_with_erased(bound_ty.into());
-                self.has_trivial_abi(self.layout_of(ty)?)
-            }
-
-            ty::Alias(..) => panic!("non-normalized type"),
-            _ => interp_ok(false),
-        }
-    }
-
     /// Find the wrapped inner type of a transparent wrapper by going for the unique
     /// non-trivial-ABI field.
     ///
@@ -125,14 +80,14 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
         layout: TyAndLayout<'tcx>,
         may_unfold: impl Fn(AdtDef<'tcx>) -> bool,
     ) -> InterpResult<'tcx, TyAndLayout<'tcx>> {
-        match *layout.ty.kind() {
+        match layout.ty.kind() {
             ty::Adt(adt_def, _) if adt_def.repr().transparent() && may_unfold(adt_def) => {
                 assert_matches!(layout.variants, rustc_abi::Variants::Single { .. });
                 // Look for non-trivial-ABI field(s).
                 let mut found = None;
                 for idx in 0..layout.fields.count() {
                     let field = layout.field(self, idx);
-                    if self.has_trivial_abi(field)? {
+                    if field.has_trivial_abi() {
                         continue;
                     }
                     // Found a non-trivial ABI field!
@@ -176,7 +131,7 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
 
         let all_fields_1zst = |variant: &VariantDef| -> InterpResult<'tcx, _> {
             for field in &variant.fields {
-                let ty = field.ty(*self.tcx, *args).skip_norm_wip();
+                let ty = field.ty(*self.tcx, args).skip_norm_wip();
                 let layout = self.layout_of(ty)?;
                 if !layout.is_1zst() {
                     return interp_ok(false);
@@ -202,7 +157,7 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
             return interp_ok(layout);
         }
         let inner =
-            relevant_variant.fields[FieldIdx::from_u32(0)].ty(*self.tcx, *args).skip_norm_wip();
+            relevant_variant.fields[FieldIdx::from_u32(0)].ty(*self.tcx, args).skip_norm_wip();
         let inner = self.layout_of(inner)?;
 
         // Check if the inner type is one of the NPO-guaranteed ones.
@@ -218,7 +173,7 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
                 // Option<&T> behaves like &T, and same for fn()
                 inner
             }
-            ty::Adt(def, _) if is_npo(*def) => {
+            ty::Adt(def, _) if is_npo(def) => {
                 // Once we found a `nonnull_optimization_guaranteed` type, further strip off
                 // newtype structs from it to find the underlying ABI type.
                 self.unfold_transparent(inner, /* may_unfold */ |def| def.is_struct())?
@@ -231,16 +186,20 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
     }
 
     /// Determine whether the given types are identical types from the perspective of C.
-    pub(super) fn identical_c_types(&self, caller_type: Ty<'tcx>, callee_type: Ty<'tcx>) -> bool {
+    pub(super) fn identical_c_types(
+        &self,
+        caller_type: Ty<'tcx>,
+        callee_type: Ty<'tcx>,
+    ) -> InterpResult<'tcx, bool> {
         if caller_type == callee_type {
-            return true;
+            return interp_ok(true);
         }
 
         // C considers two structs to be the same if they have the same name and the same
         // fields. We need a similar rules that that e.g. if caller and callee use the "same"
         // type from two different versions of the same crate, that call is accepted.
-        let ty::Adt(caller_adt, caller_args) = caller_type.kind() else { return false };
-        let ty::Adt(callee_adt, callee_args) = callee_type.kind() else { return false };
+        let ty::Adt(caller_adt, caller_args) = caller_type.kind() else { return interp_ok(false) };
+        let ty::Adt(callee_adt, callee_args) = callee_type.kind() else { return interp_ok(false) };
 
         // We want to reject compatibility between structs with and without `#[cfi_encoding]` attr,
         // see https://github.com/rust-lang/rust/pull/164739#discussion_r4360457828
@@ -265,28 +224,42 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
             // They must have equal `repr`, and it must be `repr(C)`.
             && (caller_adt.repr().c() && caller_adt.repr().equal_up_to_seed(&callee_adt.repr()))
             // They must have the same name.
-            && abi_name(*caller_adt) == abi_name(*callee_adt)
+            && abi_name(caller_adt) == abi_name(callee_adt)
         ) {
-            return false;
+            return interp_ok(false);
         }
 
         // All fields must have the same names and types as well, where "same type" recursively
         // uses this check.
         let caller_fields = &caller_adt.non_enum_variant().fields;
         let callee_fields = &callee_adt.non_enum_variant().fields;
-        caller_fields.len() == callee_fields.len()
-            && caller_fields.iter().zip(callee_fields).all(|(caller_field, callee_field)| {
-                if caller_field.name != callee_field.name {
-                    return false; // Bail on different name.
-                }
-                // Ensure the normalized type is the same.
-                let normalized_field_ty = |field: &FieldDef, args| {
-                    self.tcx.normalize_erasing_regions(self.typing_env, field.ty(*self.tcx, args))
-                };
-                let caller_ty = normalized_field_ty(caller_field, *caller_args);
-                let callee_ty = normalized_field_ty(callee_field, *callee_args);
-                self.identical_c_types(caller_ty, callee_ty)
-            })
+        interp_ok(
+            caller_fields.len() == callee_fields.len()
+                && caller_fields.iter().zip(callee_fields).try_fold(
+                    /* accumulator */ true,
+                    |acc, (caller_field, callee_field)| {
+                        // We implement `all` via `try_fold` as there is no `try_all`.
+
+                        // Bail if we already accumulated a `false`, and on different name.
+                        if !acc || caller_field.name != callee_field.name {
+                            return interp_ok(false);
+                        }
+                        // Ensure the normalized type is the same.
+                        // We also unfold repr(transparent) wrappers as part of that.
+                        let normalized_field_ty =
+                            |field: &FieldDef, args| -> InterpResult<'tcx, _> {
+                                // `layout_of` performs normalization, so we're not really skipping.
+                                let field =
+                                    self.layout_of(field.ty(*self.tcx, args).skip_norm_wip())?;
+                                // `unfold_transparent` returns a normalized type
+                                interp_ok(self.unfold_transparent(field, |adt| adt.is_struct())?.ty)
+                            };
+                        let caller_ty = normalized_field_ty(caller_field, caller_args)?;
+                        let callee_ty = normalized_field_ty(callee_field, callee_args)?;
+                        self.identical_c_types(caller_ty, callee_ty)
+                    },
+                )?,
+        )
     }
 
     /// Check if these two layouts look like they are fn-ABI-compatible.
@@ -302,7 +275,7 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
             return interp_ok(true);
         }
         // Handle trivial-ABI types.
-        if self.has_trivial_abi(caller)? && self.has_trivial_abi(callee)? {
+        if caller.has_trivial_abi() && callee.has_trivial_abi() {
             return interp_ok(true);
         }
         // Unfold newtypes and NPO optimizations.
@@ -316,7 +289,7 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
         // FIXME: This is *not* currently guaranteed by our ABI compatibility docs, but it is needed
         // for Miri itself when it checks whether shims were called with the right arguments.
         // We should eventually put this into the docs as well.
-        if self.identical_c_types(caller.ty, callee.ty) {
+        if self.identical_c_types(caller.ty, callee.ty)? {
             return interp_ok(true);
         }
         // Now see if these inner types are compatible.
@@ -340,8 +313,8 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
         let pointee_ty = |ty: Ty<'tcx>| -> InterpResult<'tcx, Option<Ty<'tcx>>> {
             // We cannot use `builtin_deref` here since we need to reject `Box<T, MyAlloc>`.
             interp_ok(Some(match ty.kind() {
-                ty::Ref(_, ty, _) => *ty,
-                ty::RawPtr(ty, _) => *ty,
+                ty::Ref(_, ty, _) => ty,
+                ty::RawPtr(ty, _) => ty,
                 // We only accept `Box` with the default allocator.
                 _ if ty.is_box_global(*self.tcx) => ty.expect_boxed_ty(),
                 _ => return interp_ok(None),
@@ -363,9 +336,9 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
         // `char` counts as `u32.`
         let int_ty = |ty: Ty<'tcx>| {
             Some(match ty.kind() {
-                ty::Int(ity) => (Integer::from_int_ty(&self.tcx, *ity), /* signed */ true),
-                ty::Uint(uty) => (Integer::from_uint_ty(&self.tcx, *uty), /* signed */ false),
-                ty::Char => (Integer::I32, /* signed */ false),
+                ty::Int(ity) => (Integer::from_int_ty(&self.tcx, ity), Signedness::Signed),
+                ty::Uint(uty) => (Integer::from_uint_ty(&self.tcx, uty), Signedness::Unsigned),
+                ty::Char => (Integer::I32, Signedness::Unsigned),
                 _ => return None,
             })
         };
@@ -740,9 +713,6 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
             throw_ub_format!("calling a function with more arguments than it expected");
         }
 
-        // All function arguments have gotten initialized, call corresponding hook.
-        M::after_stack_frame_init(self)?;
-
         // Done!
         self.push_stack_frame_done()
     }
@@ -843,6 +813,8 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
             | ty::InstanceKind::Shim(ty::ShimKind::DropGlue(..))
             | ty::InstanceKind::Shim(ty::ShimKind::Clone(..))
             | ty::InstanceKind::Shim(ty::ShimKind::FnAddrAsPtr(..))
+            | ty::InstanceKind::Shim(ty::ShimKind::FnStaticInstance(..))
+            | ty::InstanceKind::Shim(ty::ShimKind::FnStaticAsPtr(..))
             | ty::InstanceKind::Shim(ty::ShimKind::FnPtrFromPtr(..))
             | ty::InstanceKind::Shim(ty::ShimKind::ThreadLocal(..))
             | ty::InstanceKind::Shim(ty::ShimKind::AsyncDropGlueCtor(..))
@@ -954,7 +926,7 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
 
                 // Now determine the actual method to call. Usually we use the easy way of just
                 // looking up the method at index `idx`.
-                let vtable_entries = self.vtable_entries(receiver_trait.principal(), dyn_ty);
+                let vtable_entries = self.vtable_entries(receiver_trait.principal(), dyn_ty)?;
                 let Some(ty::VtblEntry::Method(fn_inst)) = vtable_entries.get(idx).copied() else {
                     // FIXME(fee1-dead) these could be variants of the UB info enum instead of this
                     throw_ub_format!("`dyn` call trying to call something that is not a method");
@@ -1010,8 +982,8 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
         let concrete_trait_ref = existential_trait_ref.with_self_ty(tcx, dyn_ty);
 
         let concrete_method = {
-            let _trace = enter_trace_span!(M, resolve::expect_resolve_for_vtable, ?def_id);
-            Instance::expect_resolve_for_vtable(
+            let _trace = enter_trace_span!(M, resolve::resolve_for_vtable, ?def_id);
+            Instance::resolve_for_vtable(
                 tcx,
                 self.typing_env,
                 def_id,
@@ -1019,7 +991,7 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
                 self.cur_span(),
             )
         };
-        assert_eq!(concrete_instance, concrete_method);
+        assert_eq!(Ok(concrete_instance), concrete_method);
     }
 
     /// Initiate a tail call to this function -- popping the current stack frame, pushing the new

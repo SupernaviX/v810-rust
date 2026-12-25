@@ -26,9 +26,29 @@ use rustc_index::{Idx, IndexSlice, IndexVec};
 use tracing::{debug, trace};
 
 use crate::{
-    BackendRepr, FieldsShape, HasDataLayout, Integer, LayoutData, Primitive, ReprOptions, Scalar,
-    StructKind, TagEncoding, VariantLayout, Variants, WrappingRange,
+    Align, BackendRepr, FieldsShape, HasDataLayout, Integer, LayoutData, Primitive, ReprOptions,
+    Scalar, Signedness, Size, StructKind, TagEncoding, VariantLayout, Variants, WrappingRange,
 };
+
+/// This option controls how coroutine saved locals are packed
+/// into the coroutine state data
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    feature = "nightly",
+    derive(
+        rustc_macros::Encodable_NoContext,
+        rustc_macros::Decodable_NoContext,
+        rustc_macros::StableHash,
+    )
+)]
+pub enum PackCoroutineLayout {
+    /// The classic layout where captures are always promoted to coroutine state prefix
+    #[default]
+    Classic,
+    /// Captures are first saved into the `UNRESUMED` state and promoted
+    /// when they are used across more than one suspension
+    CapturesOnly,
+}
 
 /// Overlap eligibility and variant assignment for each CoroutineSavedLocal.
 #[derive(Clone, Debug, PartialEq)]
@@ -164,7 +184,7 @@ where
     let max_discr = (variant_fields.len() - 1) as u128;
     let discr_int = Integer::fit_unsigned(max_discr);
     let tag = Scalar::Initialized {
-        value: Primitive::Int(discr_int, /* signed = */ false),
+        value: Primitive::Int(discr_int, Signedness::Unsigned),
         valid_range: WrappingRange { start: 0, end: max_discr },
     };
 
@@ -313,7 +333,7 @@ where
         align,
         max_repr_align: None,
         unadjusted_abi_align: align,
-        repr_c: false,
+        trivial_abi: size == Size::ZERO && align == Align::ONE,
         randomization_seed: Default::default(),
     })
 }

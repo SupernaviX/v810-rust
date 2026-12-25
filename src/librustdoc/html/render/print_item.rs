@@ -14,7 +14,7 @@ use rustc_hir::def_id::DefId;
 use rustc_index::IndexVec;
 use rustc_middle::ty::{self, TyCtxt};
 use rustc_span::hygiene::MacroKind;
-use rustc_span::symbol::{Symbol, sym};
+use rustc_span::symbol::Symbol;
 use tracing::{debug, info};
 
 use super::type_layout::document_type_layout;
@@ -105,7 +105,7 @@ pub(super) fn print_item(cx: &Context<'_>, item: &clean::Item) -> impl fmt::Disp
             }
         };
         let stability_since_raw =
-            render_stability_since_raw(item.stable_since(cx.tcx()), item.const_stability(cx.tcx()))
+            render_stability_since_raw(item.stable_since(cx.tcx), item.const_stability(cx.tcx))
                 .maybe_display()
                 .to_string();
 
@@ -297,9 +297,9 @@ fn item_module(cx: &Context<'_>, item: &clean::Item, items: &[clean::Item]) -> i
             }
         }
 
-        let tcx = cx.tcx();
+        let tcx = cx.tcx;
 
-        match cx.shared.module_sorting {
+        match cx.module_sorting {
             ModuleSorting::Alphabetical => {
                 for items in not_stripped_items.values_mut() {
                     items.sort_by(|(_, i1), (_, i2)| cmp(i1, i2, tcx));
@@ -527,8 +527,12 @@ fn print_extra_info_tags(
         // to render "unstable" everywhere.
         let stability = import_def_id
             .map_or_else(|| item.stability(tcx), |import_did| tcx.lookup_stability(import_did));
-        if stability.is_some_and(|s| s.is_unstable() && s.feature != sym::rustc_private) {
-            write!(f, "{}", tag_html("unstable", "", "Experimental"))?;
+        if crate::clean::utils::stability_is_unstable(stability) {
+            if stability.is_some_and(|s| s.is_internal()) {
+                write!(f, "{}", tag_html("internal", "", "Internal"))?;
+            } else {
+                write!(f, "{}", tag_html("unstable", "", "Experimental"))?;
+            }
         }
 
         debug!(name = ?item.name, cfg = ?item.cfg, parent_cfg = ?parent.cfg, "Portability");
@@ -552,7 +556,7 @@ fn print_extra_info_tags(
 
 fn item_function(cx: &Context<'_>, it: &clean::Item, f: &clean::Function) -> impl fmt::Display {
     fmt::from_fn(|w| {
-        let tcx = cx.tcx();
+        let tcx = cx.tcx;
         let header = it.fn_header(tcx).expect("printing a function which isn't a function");
         debug!(
             "item_function/const: {:?} {:?} {:?} {:?}",
@@ -629,7 +633,7 @@ impl NegativeMarker {
 
 fn item_trait(cx: &Context<'_>, it: &clean::Item, t: &clean::Trait) -> impl fmt::Display {
     fmt::from_fn(|w| {
-        let tcx = cx.tcx();
+        let tcx = cx.tcx;
         let bounds = print_bounds(&t.bounds, false, cx);
 
         let required_types =
@@ -716,7 +720,7 @@ fn item_trait(cx: &Context<'_>, it: &clean::Item, t: &clean::Trait) -> impl fmt:
                         &mut w,
                         format_args!(
                             "{count_consts} associated constant{plural_const} and \
-                         {count_fns} method{plural_method}",
+                             {count_fns} method{plural_method}",
                             plural_const = pluralize(count_consts),
                             plural_method = pluralize(count_fns),
                         ),
@@ -750,35 +754,7 @@ fn item_trait(cx: &Context<'_>, it: &clean::Item, t: &clean::Trait) -> impl fmt:
 
                 if !required_fns.is_empty() {
                     writeln!(w, "    // Required method{}", pluralize(required_fns.len()))?;
-                }
-                for (pos, m) in required_fns.iter().enumerate() {
-                    render_assoc_item(
-                        m,
-                        AssocItemLink::Anchor(None),
-                        ItemType::Trait,
-                        4,
-                        Ending::NoNewline,
-                        RenderMode::Normal,
-                        cx,
-                    )
-                    .fmt(w)?;
-                    w.write_str(";\n")?;
-
-                    if pos < required_fns.len() - 1 {
-                        w.write_str("<span class=\"item-spacer\"></span>")?;
-                    }
-                }
-                if !required_fns.is_empty() && !provided_fns.is_empty() {
-                    w.write_str("\n")?;
-                }
-
-                if !provided_fns.is_empty() {
-                    writeln!(w, "    // Provided method{}", pluralize(provided_fns.len()))?;
-                }
-                for (pos, m) in provided_fns.iter().enumerate() {
-                    writeln!(
-                        w,
-                        "{} {{ ... }}",
+                    for (pos, m) in required_fns.iter().enumerate() {
                         render_assoc_item(
                             m,
                             AssocItemLink::Anchor(None),
@@ -788,10 +764,38 @@ fn item_trait(cx: &Context<'_>, it: &clean::Item, t: &clean::Trait) -> impl fmt:
                             RenderMode::Normal,
                             cx,
                         )
-                    )?;
+                        .fmt(w)?;
+                        w.write_str(";\n")?;
 
-                    if pos < provided_fns.len() - 1 {
-                        w.write_str("<span class=\"item-spacer\"></span>")?;
+                        if pos < required_fns.len() - 1 {
+                            w.write_str("<span class=\"item-spacer\"></span>")?;
+                        }
+                    }
+                }
+
+                if !provided_fns.is_empty() {
+                    if !required_fns.is_empty() {
+                        w.write_str("\n")?;
+                    }
+                    writeln!(w, "    // Provided method{}", pluralize(provided_fns.len()))?;
+                    for (pos, m) in provided_fns.iter().enumerate() {
+                        writeln!(
+                            w,
+                            "{} {{ ... }}",
+                            render_assoc_item(
+                                m,
+                                AssocItemLink::Anchor(None),
+                                ItemType::Trait,
+                                4,
+                                Ending::NoNewline,
+                                RenderMode::Normal,
+                                cx,
+                            )
+                        )?;
+
+                        if pos < provided_fns.len() - 1 {
+                            w.write_str("<span class=\"item-spacer\"></span>")?;
+                        }
                     }
                 }
                 if toggle {
@@ -806,8 +810,10 @@ fn item_trait(cx: &Context<'_>, it: &clean::Item, t: &clean::Trait) -> impl fmt:
             let v2;
             write!(
                 w,
-                "<div class=\"impl-restriction\">ⓘ <i>This trait cannot be implemented outside <code>{}</code>.</i></div>",
-                if cx.cache().document_private {
+                "<div class=\"impl-restriction\">\
+                     ⓘ <i>This trait cannot be implemented outside <code>{}</code>.</i>\
+                 </div>",
+                if cx.cache.document_private {
                     v1 =
                         rustc_middle::ty::print::with_resolve_crate_name!(tcx.def_path_str(def_id));
                     v1.as_str()
@@ -831,7 +837,7 @@ fn item_trait(cx: &Context<'_>, it: &clean::Item, t: &clean::Trait) -> impl fmt:
                 let content = document_full(m, cx, HeadingOffset::H5).to_string();
 
                 let mut deprecation_class =
-                    if m.is_deprecated(cx.tcx()) { " deprecated" } else { "" };
+                    if m.is_deprecated(cx.tcx) { " deprecated" } else { "" };
 
                 let toggled = !content.is_empty();
                 if toggled {
@@ -867,6 +873,105 @@ fn item_trait(cx: &Context<'_>, it: &clean::Item, t: &clean::Trait) -> impl fmt:
                 }
                 Ok(())
             })
+        }
+
+        fn trait_implementors(
+            cx: &Context<'_>,
+            w: &mut fmt::Formatter<'_>,
+            it: &clean::Item,
+            t: &clean::Trait,
+            synthetic: &[&&Impl],
+            concrete: &[&&Impl],
+            foreign: &[&Impl],
+            implementor_dups: FxHashMap<Symbol, (DefId, bool)>,
+        ) -> fmt::Result {
+            let tcx = cx.tcx;
+            if !foreign.is_empty() {
+                write!(
+                    w,
+                    "{}",
+                    write_section_heading(
+                        "Implementations on Foreign Types",
+                        "foreign-impls",
+                        None,
+                        ""
+                    )
+                )?;
+
+                for implementor in foreign {
+                    let provided_methods = implementor.inner_impl().provided_trait_methods(tcx);
+                    let assoc_link =
+                        AssocItemLink::GotoSource(implementor.impl_item.item_id, &provided_methods);
+                    write!(
+                        w,
+                        "{}",
+                        render_impl(
+                            cx,
+                            implementor,
+                            it,
+                            assoc_link,
+                            RenderMode::Normal,
+                            None,
+                            &[],
+                            ImplRenderingParameters {
+                                show_def_docs: false,
+                                show_default_items: false,
+                                show_non_assoc_items: true,
+                                toggle_open_by_default: false,
+                            },
+                        )
+                    )?;
+                }
+            }
+
+            // even without any implementations to write in, we still want the heading and list, so the
+            // implementors javascript file pulled in below has somewhere to write the impls into
+            write!(
+                w,
+                "{}",
+                write_section_heading(
+                    "Implementors",
+                    "implementors",
+                    None,
+                    "<div id=\"implementors-list\">",
+                )
+            )?;
+            let mut negative_marker = NegativeMarker::new();
+            for implementor in concrete {
+                negative_marker.insert_if_needed(w, implementor)?;
+                write!(w, "{}", render_implementor(cx, implementor, it, &implementor_dups, &[]))?;
+            }
+            w.write_str("</div>")?;
+
+            if t.is_auto(tcx) {
+                write!(
+                    w,
+                    "{}",
+                    write_section_heading(
+                        "Auto implementors",
+                        "synthetic-implementors",
+                        None,
+                        "<div id=\"synthetic-implementors-list\">",
+                    )
+                )?;
+                let mut negative_marker = NegativeMarker::new();
+                for implementor in synthetic {
+                    negative_marker.insert_if_needed(w, implementor)?;
+                    write!(
+                        w,
+                        "{}",
+                        render_implementor(
+                            cx,
+                            implementor,
+                            it,
+                            &implementor_dups,
+                            &collect_paths_for_type(&implementor.inner_impl().for_, &cx.cache,),
+                        )
+                    )?;
+                }
+                w.write_str("</div>")?;
+            }
+            Ok(())
         }
 
         if !required_consts.is_empty() {
@@ -1004,19 +1109,19 @@ fn item_trait(cx: &Context<'_>, it: &clean::Item, t: &clean::Trait) -> impl fmt:
                     "<div class=\"dyn-compatibility-info\"><p>This trait {} \
                     <a href=\"{base}/reference/items/traits.html#dyn-compatibility\">dyn compatible</a>.</p>\
                     <p><i>In older versions of Rust, dyn compatibility was called \"object safety\".</i></p></div>",
-                    if t.is_dyn_compatible(cx.tcx()) { "<b>is</b>" } else { "is <b>not</b>" },
+                    if t.is_dyn_compatible(cx.tcx) { "<b>is</b>" } else { "is <b>not</b>" },
                     base = crate::clean::utils::DOC_RUST_LANG_ORG_VERSION
                 ),
             ),
         )?;
 
-        if let Some(implementors) = cx.shared.cache.implementors.get(&it.item_id.expect_def_id()) {
-            // The DefId is for the first Type found with that name. The bool is
-            // if any Types with the same name but different DefId have been found.
-            let mut implementor_dups: FxHashMap<Symbol, (DefId, bool)> = FxHashMap::default();
+        // The DefId is for the first Type found with that name. The bool is
+        // if any Types with the same name but different DefId have been found.
+        let mut implementor_dups: FxHashMap<Symbol, (DefId, bool)> = FxHashMap::default();
+        if let Some(implementors) = cx.cache.implementors.get(&it.item_id.expect_def_id()) {
             for implementor in implementors {
                 if let Some(did) =
-                    implementor.inner_impl().for_.without_borrowed_ref().def_id(&cx.shared.cache)
+                    implementor.inner_impl().for_.without_borrowed_ref().def_id(&cx.cache)
                     && !did.is_local()
                 {
                     extern_crates.insert(did.krate);
@@ -1044,118 +1149,9 @@ fn item_trait(cx: &Context<'_>, it: &clean::Item, t: &clean::Trait) -> impl fmt:
             concrete.sort_by_cached_key(|i| ImplString::new_impl(i, cx));
             foreign.sort_by_cached_key(|i| ImplString::new_impl(i, cx));
 
-            if !foreign.is_empty() {
-                write!(
-                    w,
-                    "{}",
-                    write_section_heading(
-                        "Implementations on Foreign Types",
-                        "foreign-impls",
-                        None,
-                        ""
-                    )
-                )?;
-
-                for implementor in foreign {
-                    let provided_methods = implementor.inner_impl().provided_trait_methods(tcx);
-                    let assoc_link =
-                        AssocItemLink::GotoSource(implementor.impl_item.item_id, &provided_methods);
-                    write!(
-                        w,
-                        "{}",
-                        render_impl(
-                            cx,
-                            implementor,
-                            it,
-                            assoc_link,
-                            RenderMode::Normal,
-                            None,
-                            &[],
-                            ImplRenderingParameters {
-                                show_def_docs: false,
-                                show_default_items: false,
-                                show_non_assoc_items: true,
-                                toggle_open_by_default: false,
-                            },
-                        )
-                    )?;
-                }
-            }
-
-            write!(
-                w,
-                "{}",
-                write_section_heading(
-                    "Implementors",
-                    "implementors",
-                    None,
-                    "<div id=\"implementors-list\">",
-                )
-            )?;
-            let mut negative_marker = NegativeMarker::new();
-            for implementor in concrete {
-                negative_marker.insert_if_needed(w, implementor)?;
-                write!(w, "{}", render_implementor(cx, implementor, it, &implementor_dups, &[]))?;
-            }
-            w.write_str("</div>")?;
-
-            if t.is_auto(tcx) {
-                write!(
-                    w,
-                    "{}",
-                    write_section_heading(
-                        "Auto implementors",
-                        "synthetic-implementors",
-                        None,
-                        "<div id=\"synthetic-implementors-list\">",
-                    )
-                )?;
-                let mut negative_marker = NegativeMarker::new();
-                for implementor in synthetic {
-                    negative_marker.insert_if_needed(w, implementor)?;
-                    write!(
-                        w,
-                        "{}",
-                        render_implementor(
-                            cx,
-                            implementor,
-                            it,
-                            &implementor_dups,
-                            &collect_paths_for_type(
-                                &implementor.inner_impl().for_,
-                                &cx.shared.cache,
-                            ),
-                        )
-                    )?;
-                }
-                w.write_str("</div>")?;
-            }
+            trait_implementors(cx, w, it, t, &synthetic, &concrete, &foreign, implementor_dups)?;
         } else {
-            // even without any implementations to write in, we still want the heading and list, so the
-            // implementors javascript file pulled in below has somewhere to write the impls into
-            write!(
-                w,
-                "{}",
-                write_section_heading(
-                    "Implementors",
-                    "implementors",
-                    None,
-                    "<div id=\"implementors-list\"></div>",
-                )
-            )?;
-
-            if t.is_auto(tcx) {
-                write!(
-                    w,
-                    "{}",
-                    write_section_heading(
-                        "Auto implementors",
-                        "synthetic-implementors",
-                        None,
-                        "<div id=\"synthetic-implementors-list\"></div>",
-                    )
-                )?;
-            }
+            trait_implementors(cx, w, it, t, &[], &[], &[], implementor_dups)?;
         }
 
         // [RUSTDOCIMPL] trait.impl
@@ -1232,8 +1228,8 @@ fn item_trait(cx: &Context<'_>, it: &clean::Item, t: &clean::Trait) -> impl fmt:
         let mut js_src_path: UrlPartsBuilder =
             iter::repeat_n("..", cx.current.len()).chain(iter::once("trait.impl")).collect();
         if let Some(did) = it.item_id.as_def_id()
-            && let get_extern = { || cx.shared.cache.external_paths.get(&did).map(|s| &s.0) }
-            && let Some(fqp) = cx.shared.cache.exact_paths.get(&did).or_else(get_extern)
+            && let get_extern = { || cx.cache.external_paths.get(&did).map(|s| &s.0) }
+            && let Some(fqp) = cx.cache.exact_paths.get(&did).or_else(get_extern)
         {
             js_src_path.extend(fqp[..fqp.len() - 1].iter().copied());
             js_src_path.push_fmt(format_args!("{}.{}.js", it.type_(), fqp.last().unwrap()));
@@ -1307,7 +1303,7 @@ fn item_type_alias(cx: &Context<'_>, it: &clean::Item, t: &clean::TypeAlias) -> 
             let where_clause =
                 print_where_clause(&t.generics, cx, 0, Ending::NoNewline).maybe_display();
 
-            if cx.tcx().type_alias_is_checked(def_id) {
+            if cx.tcx.type_alias_is_checked(def_id) {
                 write!(w, " = {type_}{where_clause}")
             } else {
                 write!(w, "{where_clause} = {type_}")
@@ -1321,7 +1317,7 @@ fn item_type_alias(cx: &Context<'_>, it: &clean::Item, t: &clean::TypeAlias) -> 
         if let Some(inner_type) = &t.inner_type {
             write!(w, "{}", write_section_heading("Aliased Type", "aliased-type", None, ""))?;
 
-            let ty = cx.tcx().type_of(def_id).instantiate_identity().skip_norm_wip();
+            let ty = cx.tcx.type_of(def_id).instantiate_identity().skip_norm_wip();
             let adt_def_id = ty.ty_adt_def().unwrap().did();
 
             match inner_type {
@@ -1440,7 +1436,7 @@ fn item_type_alias(cx: &Context<'_>, it: &clean::Item, t: &clean::TypeAlias) -> 
         //
         // [JSONP]: https://en.wikipedia.org/wiki/JSONP
         // [^115718]: https://github.com/rust-lang/rust/issues/115718
-        let cache = &cx.shared.cache;
+        let cache = &cx.cache;
         if let Some(target_did) = t.type_.def_id(cache)
             && let get_extern = { || cache.external_paths.get(&target_did).map(|(fqp, shortty)| (fqp, *shortty)) }
             && let Some((target_fqp, target_type)) =
@@ -1520,22 +1516,26 @@ impl<'a, 'cx: 'a> ItemUnion<'a, 'cx> {
     }
 
     fn stability_field(&self, field: &clean::Item) -> Option<String> {
-        field.stability_class(self.cx.tcx())
+        field.stability_class(self.cx.tcx)
     }
 
-    fn print_ty(&self, ty: &'a clean::Type) -> impl Display {
-        print_type(ty, self.cx)
+    fn print_field_type(&self, sf: &'a clean::StructField) -> impl Display {
+        print_type(&sf.type_, self.cx)
+    }
+
+    fn print_field_safety(&self, sf: &'a clean::StructField) -> impl Display {
+        print_field_safety(sf.safety)
     }
 
     // FIXME (GuillaumeGomez): When <https://github.com/askama-rs/askama/issues/452> is implemented,
     // we can replace the returned value with:
     //
-    // `iter::Peekable<impl Iterator<Item = (&'a clean::Item, &'a clean::Type)>>`
+    // `iter::Peekable<impl Iterator<Item = (&'a clean::Item, &'a clean::StructField)>>`
     //
     // And update `item_union.html`.
-    fn fields_iter(&self) -> impl Iterator<Item = (&'a clean::Item, &'a clean::Type)> {
+    fn fields_iter(&self) -> impl Iterator<Item = (&'a clean::Item, &'a clean::StructField)> {
         self.fields.iter().filter_map(|f| match f.kind {
-            ItemKind::StructField(ref ty) => Some((f, ty)),
+            ItemKind::StructField(ref sf) => Some((f, sf)),
             _ => None,
         })
     }
@@ -1556,6 +1556,13 @@ fn item_union(cx: &Context<'_>, it: &clean::Item, s: &clean::Union) -> impl fmt:
     })
 }
 
+fn print_field_safety(safety: hir::Safety) -> impl Display {
+    match safety {
+        hir::Safety::Unsafe => "<b>unsafe</b> ",
+        hir::Safety::Safe => "",
+    }
+}
+
 fn print_tuple_struct_fields(cx: &Context<'_>, s: &[clean::Item]) -> impl Display {
     fmt::from_fn(|f| {
         if !s.is_empty()
@@ -1569,7 +1576,7 @@ fn print_tuple_struct_fields(cx: &Context<'_>, s: &[clean::Item]) -> impl Displa
             .map(|ty| {
                 fmt::from_fn(|f| match ty.kind {
                     ItemKind::Stripped(ItemKind::StructField(_)) => f.write_str("_"),
-                    ItemKind::StructField(ref ty) => write!(f, "{}", print_type(ty, cx)),
+                    ItemKind::StructField(ref sf) => write!(f, "{}", print_type(&sf.type_, cx)),
                     _ => unreachable!(),
                 })
             })
@@ -1682,7 +1689,7 @@ fn should_show_enum_discriminant(
     if has_variants_with_value {
         return true;
     }
-    let repr = cx.tcx().adt_def(enum_def_id).repr();
+    let repr = cx.tcx.adt_def(enum_def_id).repr();
     repr.c() || repr.int.is_some()
 }
 
@@ -1697,10 +1704,10 @@ fn display_c_like_variant(
     fmt::from_fn(move |w| {
         let name = item.name.unwrap();
         if let Some(ref value) = variant.discriminant {
-            write!(w, "{} = {}", name.as_str(), value.value(cx.tcx(), true))?;
+            write!(w, "{} = {}", name.as_str(), value.value(cx.tcx, true))?;
         } else if should_show_enum_discriminant {
-            let adt_def = cx.tcx().adt_def(enum_def_id);
-            let discr = adt_def.discriminant_for_variant(cx.tcx(), index);
+            let adt_def = cx.tcx.adt_def(enum_def_id);
+            let discr = adt_def.discriminant_for_variant(cx.tcx, index);
             // Use `discr`'s `Display` impl to render the value with the correct
             // signedness, including proper sign-extension for signed types.
             write!(w, "{} = {}", name.as_str(), discr)?;
@@ -1798,7 +1805,7 @@ fn item_variants(
     enum_def_id: DefId,
 ) -> impl fmt::Display {
     fmt::from_fn(move |w| {
-        let tcx = cx.tcx();
+        let tcx = cx.tcx;
         write!(
             w,
             "{}",
@@ -1890,7 +1897,7 @@ fn item_variants(
                 for field in fields {
                     match field.kind {
                         ItemKind::Stripped(ItemKind::StructField(_)) => {}
-                        ItemKind::StructField(ref ty) => {
+                        ItemKind::StructField(ref sf) => {
                             let id = cx.derive_id(format!(
                                 "variant.{}.field.{}",
                                 variant.name.unwrap(),
@@ -1906,12 +1913,13 @@ fn item_variants(
                             render_attributes_in_code(w, field, "", cx)?;
                             write!(
                                 w,
-                                "{f}: {t}</code>\
+                                "{safety}{name}: {ty}</code>\
                                     </span>\
                                     {doc}\
                                 </div>",
-                                f = field.name.unwrap(),
-                                t = print_type(ty, cx),
+                                safety = print_field_safety(sf.safety),
+                                name = field.name.unwrap(),
+                                ty = print_type(&sf.type_, cx),
                                 doc = document(cx, field, Some(variant), HeadingOffset::H5),
                             )?;
                         }
@@ -1991,8 +1999,7 @@ fn item_primitive(cx: &Context<'_>, it: &clean::Item) -> impl fmt::Display {
         } else {
             // We handle the "reference" primitive type on its own because we only want to list
             // implementations on generic types.
-            let (concrete, synthetic, blanket_impl) =
-                get_filtered_impls_for_reference(&cx.shared, it);
+            let (concrete, synthetic, blanket_impl) = get_filtered_impls_for_reference(cx, it);
 
             render_all_impls(w, cx, it, concrete, synthetic, blanket_impl)
         }
@@ -2008,7 +2015,7 @@ fn item_constant(
 ) -> impl fmt::Display {
     fmt::from_fn(|w| {
         wrap_item(w, |w| {
-            let tcx = cx.tcx();
+            let tcx = cx.tcx;
             render_attributes_in_code(w, it, "", cx)?;
 
             write!(
@@ -2130,7 +2137,7 @@ fn item_fields(
         let mut fields = fields
             .iter()
             .filter_map(|f| match f.kind {
-                ItemKind::StructField(ref ty) => Some((f, ty)),
+                ItemKind::StructField(ref sf) => Some((f, sf)),
                 _ => None,
             })
             .peekable();
@@ -2147,7 +2154,7 @@ fn item_fields(
                 "{}",
                 write_section_heading(title, "fields", Some("fields"), document_non_exhaustive(it))
             )?;
-            for (index, (field, ty)) in fields.enumerate() {
+            for (index, (field, struct_field)) in fields.enumerate() {
                 let field_name =
                     field.name.map_or_else(|| index.to_string(), |sym| sym.as_str().to_string());
                 let id = cx.derive_id(format!("{typ}.{field_name}", typ = ItemType::StructField));
@@ -2161,10 +2168,11 @@ fn item_fields(
                 render_attributes_in_code(w, field, "", cx)?;
                 write!(
                     w,
-                    "{field_name}: {ty}</code>\
+                    "{safety}{field_name}: {ty}</code>\
                     </span>\
                     {doc}",
-                    ty = print_type(ty, cx),
+                    safety = print_field_safety(struct_field.safety),
+                    ty = print_type(&struct_field.type_, cx),
                     doc = document(cx, field, Some(it), HeadingOffset::H3),
                 )?;
             }
@@ -2483,14 +2491,15 @@ fn render_union(
         }
 
         for field in fields {
-            if let ItemKind::StructField(ref ty) = field.kind {
+            if let ItemKind::StructField(ref sf) = field.kind {
                 render_attributes_in_code(&mut f, field, "    ", cx)?;
                 writeln!(
                     f,
-                    "    {}{}: {},",
-                    visibility_print_with_space(field, cx),
-                    field.name.unwrap(),
-                    print_type(ty, cx)
+                    "    {vis}{safety}{name}: {ty},",
+                    vis = visibility_print_with_space(field, cx),
+                    safety = sf.safety.print_with_space(),
+                    name = field.name.unwrap(),
+                    ty = print_type(&sf.type_, cx)
                 )?;
             }
         }
@@ -2580,14 +2589,15 @@ fn render_struct_fields(
                     writeln!(w)?;
                 }
                 for field in fields {
-                    if let ItemKind::StructField(ref ty) = field.kind {
+                    if let ItemKind::StructField(ref sf) = field.kind {
                         render_attributes_in_code(w, field, format_args!("{tab}    "), cx)?;
                         writeln!(
                             w,
-                            "{tab}    {vis}{name}: {ty},",
+                            "{tab}    {vis}{safety}{name}: {ty},",
                             vis = visibility_print_with_space(field, cx),
+                            safety = sf.safety.print_with_space(),
                             name = field.name.unwrap(),
-                            ty = print_type(ty, cx)
+                            ty = print_type(&sf.type_, cx)
                         )?;
                     }
                 }
@@ -2625,12 +2635,13 @@ fn render_struct_fields(
                             ItemKind::Stripped(ItemKind::StructField(..)) => {
                                 write!(w, "_")?;
                             }
-                            ItemKind::StructField(ref ty) => {
+                            ItemKind::StructField(ref sf) => {
                                 write!(
                                     w,
-                                    "{}{}",
-                                    visibility_print_with_space(field, cx),
-                                    print_type(ty, cx),
+                                    "{vis}{safety}{ty}",
+                                    vis = visibility_print_with_space(field, cx),
+                                    safety = sf.safety.print_with_space(),
+                                    ty = print_type(&sf.type_, cx),
                                 )?;
                             }
                             _ => unreachable!(),

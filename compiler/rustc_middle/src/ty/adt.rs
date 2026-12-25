@@ -183,7 +183,7 @@ impl StableHash for AdtDefData {
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, StableHash)]
-#[rustc_pass_by_value]
+#[lint::pass_by_value]
 pub struct AdtDef<'tcx>(pub Interned<'tcx, AdtDefData>);
 
 impl<'tcx> AdtDef<'tcx> {
@@ -246,7 +246,7 @@ impl<'tcx> AdtDef<'tcx> {
             ty::Adt(base_def, base_args) => {
                 let variant = base_def.variant(variant_idx);
                 let field = &variant.fields[field_idx];
-                let ty = field.ty(tcx, *base_args).skip_norm_wip();
+                let ty = field.ty(tcx, base_args).skip_norm_wip();
                 (ty, base_def.is_enum().then_some(variant.name), field.name)
             }
             ty::Tuple(tys) => {
@@ -269,6 +269,13 @@ impl<'tcx> AdtDef<'tcx> {
             _ => panic!(),
         };
         Some(FieldInfo { base, ty, variant, variant_idx, name, field_idx })
+    }
+
+    pub fn find_variant_by(
+        self,
+        f: impl Fn(&VariantDef) -> bool,
+    ) -> Option<(VariantIdx, &'tcx VariantDef)> {
+        self.variants().iter_enumerated().find(|(_, variant_def)| f(variant_def))
     }
 }
 
@@ -649,7 +656,7 @@ impl<'tcx> AdtDef<'tcx> {
         let repr_type = self.repr().discr_type();
         match tcx.const_eval_poly(expr_did) {
             Ok(val) => {
-                let typing_env = ty::TypingEnv::post_analysis(tcx, expr_did);
+                let typing_env = ty::TypingEnv::post_analysis_no_rigid_aliases(tcx, expr_did);
                 let ty = repr_type.to_ty(tcx);
                 if let Some(b) = val.try_to_bits_for_ty(tcx, typing_env, ty) {
                     trace!("discriminants: {} ({:?})", b, repr_type);

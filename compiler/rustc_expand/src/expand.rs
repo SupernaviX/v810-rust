@@ -23,7 +23,6 @@ use rustc_data_structures::flat_map_in_place::FlatMapInPlace;
 use rustc_errors::PResult;
 use rustc_feature::Features;
 use rustc_hir::def::MacroKinds;
-use rustc_lint_defs::builtin::{UNUSED_ATTRIBUTES, UNUSED_DOC_COMMENTS};
 use rustc_parse::parser::{
     AllowConstBlockItems, AttemptLocalParseRecovery, CommaRecoveryMode, ForceCollect, Parser,
     RecoverColon, RecoverComma, Recovery, token_descr,
@@ -1257,7 +1256,12 @@ trait InvocationCollectorNode: HasAttrs + HasNodeId + Sized + DeclaredIdents {
     fn flatten_outputs(_outputs: impl Iterator<Item = Self::OutputTy>) -> Self::OutputTy {
         unreachable!()
     }
-    fn pre_flat_map_node_collect_attr(_cfg: &StripUnconfigured<'_>, _attr: &ast::Attribute) {}
+    fn pre_flat_map_node_collect_attr(
+        _cfg: &StripUnconfigured<'_>,
+        _attr: &ast::Attribute,
+        _span: Span,
+    ) {
+    }
     fn post_flat_map_node_collect_bang(_output: &mut Self::OutputTy, _add_semicolon: AddSemicolon) {
     }
     fn wrap_flat_map_node_walk_flat_map(
@@ -1409,7 +1413,6 @@ impl InvocationCollectorNode for Box<ast::Item> {
                         ecx.sess,
                         ecx.ecfg.features,
                         ecx.resolver.registered_lint_tools(),
-                        ecx.current_expansion.lint_node_id,
                         &node.attrs,
                         &items,
                         ident.name,
@@ -1770,7 +1773,7 @@ impl InvocationCollectorNode for ast::Arm {
 impl InvocationCollectorNode for ast::Stmt {
     const KIND: AstFragmentKind = AstFragmentKind::Stmts;
     fn to_annotatable(self) -> Annotatable {
-        Annotatable::Stmt(Box::new(self))
+        Annotatable::Stmt(self)
     }
     fn fragment_to_output(fragment: AstFragment) -> Self::OutputTy {
         fragment.make_stmts()
@@ -1985,8 +1988,12 @@ impl InvocationCollectorNode for AstNodeWrapper<Box<ast::Expr>, OptExprTag> {
             _ => unreachable!(),
         }
     }
-    fn pre_flat_map_node_collect_attr(cfg: &StripUnconfigured<'_>, attr: &ast::Attribute) {
-        cfg.maybe_emit_expr_attr_err(attr);
+    fn pre_flat_map_node_collect_attr(
+        cfg: &StripUnconfigured<'_>,
+        attr: &ast::Attribute,
+        span: Span,
+    ) {
+        cfg.maybe_emit_expr_attr_err(attr, span);
     }
     fn as_target(&self) -> Target {
         Target::Expression
@@ -2229,13 +2236,10 @@ impl<'a, 'b> InvocationCollector<'a, 'b> {
     // Run attributes through the attribute parser
     // since they will not be detected after macro expansion.
     fn check_attributes(&self, attrs: &[ast::Attribute], call: &ast::MacCall) {
-        use SyntheticAttr::*;
-        let mut attrs = attrs.iter().peekable();
-        let mut span: Option<Span> = None;
-        while let Some(attr) = attrs.next() {
+        let parse = |group| {
             AttributeParser::parse_limited_all(
                 self.cx.sess,
-                slice::from_ref(attr),
+                group,
                 None,
                 AstTarget::MacroCall,
                 call.span(),
@@ -2243,51 +2247,23 @@ impl<'a, 'b> InvocationCollector<'a, 'b> {
                 Some(self.cx.ecfg.features),
                 ShouldEmit::ErrorsAndLints { recovery: Recovery::Allowed },
                 Some(self.cx.resolver.registered_attr_tools()),
-            );
+                Some(self.cx.resolver.registered_lint_tools()),
+            )
+        };
 
-            let current_span = if let Some(sp) = span { sp.to(attr.span) } else { attr.span };
-            span = Some(current_span);
-
-            if attrs.peek().is_some_and(|next_attr| next_attr.doc_str().is_some()) {
+        let mut doc_attrs = vec![];
+        for attr in attrs {
+            if matches!(attr.kind, AttrKind::DocComment(..)) {
+                doc_attrs.push(attr.clone());
                 continue;
             }
+            parse(slice::from_ref(attr));
+        }
 
-            if match &attr.kind {
-                AttrKind::Normal(normal) => normal.item.name() == Some(sym::doc),
-                AttrKind::DocComment(..) => true,
-                _ => false,
-            } {
-                self.cx.sess.psess.buffer_lint(
-                    UNUSED_DOC_COMMENTS,
-                    current_span,
-                    self.cx.current_expansion.lint_node_id,
-                    crate::diagnostics::MacroCallUnusedDocComment { span: attr.span },
-                );
-                continue;
-            }
-
-            match &attr.kind {
-                AttrKind::Normal(normal)
-                    if rustc_attr_parsing::is_builtin_attr(&normal.item)
-                        && !AttributeParser::is_parsed_attribute(&attr.path()) =>
-                {
-                    let attr_name = attr.name().unwrap();
-                    self.cx.sess.psess.buffer_lint(
-                        UNUSED_ATTRIBUTES,
-                        attr.span,
-                        self.cx.current_expansion.lint_node_id,
-                        crate::diagnostics::UnusedBuiltinAttribute {
-                            attr_name,
-                            macro_name: pprust::path_to_string(&call.path),
-                            invoc_span: call.path.span,
-                            attr_span: attr.span,
-                        },
-                    );
-                }
-                AttrKind::Normal(_) => {}
-                AttrKind::Synthetic(CfgTrace(_) | CfgAttrTrace(_)) | AttrKind::Generated(..) => {}
-                AttrKind::DocComment(..) => unreachable!(), // handled above
-            }
+        // Parse all doc comments together in a group, to prevent a group of
+        // unused doc comments from emitting multiple lints
+        if !doc_attrs.is_empty() {
+            parse(doc_attrs.as_slice());
         }
     }
 
@@ -2365,8 +2341,13 @@ impl<'a, 'b> InvocationCollector<'a, 'b> {
                         continue;
                     }
                     _ => {
-                        Node::pre_flat_map_node_collect_attr(&self.cfg(), &attr);
-                        self.collect_attr((attr, pos, derives), node.to_annotatable(), Node::KIND)
+                        let annotatable = node.to_annotatable();
+                        Node::pre_flat_map_node_collect_attr(
+                            &self.cfg(),
+                            &attr,
+                            annotatable.span(),
+                        );
+                        self.collect_attr((attr, pos, derives), annotatable, Node::KIND)
                             .make_ast::<Node>()
                     }
                 },
@@ -2593,7 +2574,7 @@ impl<'a, 'b> MutVisitor for InvocationCollector<'a, 'b> {
     fn visit_expr(&mut self, node: &mut ast::Expr) {
         // FIXME: Feature gating is performed inconsistently between `Expr` and `OptExpr`.
         if let Some(attr) = node.attrs.first() {
-            self.cfg().maybe_emit_expr_attr_err(attr);
+            self.cfg().maybe_emit_expr_attr_err(attr, node.span);
         }
         self.visit_node(node)
     }

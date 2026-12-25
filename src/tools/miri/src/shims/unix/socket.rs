@@ -5,8 +5,10 @@ use std::time::Duration;
 use rustc_abi::Size;
 use rustc_target::spec::Os;
 
-use crate::shims::files::FdNum;
+use crate::helpers::Flags;
+use crate::shims::files::{FdNum, FileDescriptorFlags};
 use crate::shims::unix::UnixFileDescription;
+use crate::shims::unix::fd::EvalContextExt as _;
 use crate::shims::unix::socket_address::EvalContextExt as _;
 use crate::shims::unix::tcp_socket::TcpSocket;
 use crate::shims::unix::udp_socket::UdpSocket;
@@ -47,7 +49,7 @@ pub trait UnixSocketFileDescription: UnixFileDescription {
     fn accept<'tcx>(
         self: FileDescriptionRef<Self>,
         _communicate_allowed: bool,
-        _is_client_sock_non_block: bool,
+        _flags: i32,
         _ecx: &mut MiriInterpCx<'tcx>,
         _finish: DynMachineCallback<'tcx, Result<(FdNum, SocketAddr), IoError>>,
     ) -> InterpResult<'tcx> {
@@ -227,43 +229,38 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         type_: &OpTy<'tcx>,
         protocol: &OpTy<'tcx>,
     ) -> InterpResult<'tcx, Scalar> {
-        let this = self.eval_context_mut();
+        let ecx = self.eval_context_mut();
 
-        let domain = this.read_scalar(domain)?.to_i32()?;
-        let mut flags = this.read_scalar(type_)?.to_i32()?;
-        let protocol = this.read_scalar(protocol)?.to_i32()?;
+        let domain = ecx.read_scalar(domain)?.to_i32()?;
+        let type_ = ecx.read_scalar(type_)?.to_i32()?;
+        let protocol = ecx.read_scalar(protocol)?.to_i32()?;
 
         // Reject if isolation is enabled
-        if let IsolatedOp::Reject(reject_with) = this.machine.isolated_op {
-            this.reject_in_isolation("`socket`", reject_with)?;
-            return this.set_errno_and_return_neg1_i32(LibcError("EACCES"));
+        if let IsolatedOp::Reject(reject_with) = ecx.machine.isolated_op {
+            ecx.reject_in_isolation("`socket`", reject_with)?;
+            return ecx.set_errno_and_return_neg1_i32(LibcError("EACCES"));
         }
 
         let mut is_non_block = false;
+        let mut is_cloexec = false;
 
-        // Interpret the flag. Every flag we recognize is "subtracted" from `flags`, so
-        // if there is anything left at the end, that's an unsupported flag.
+        // Interpret the flags, which are stored in the type.
+        let mut flags = Flags(type_);
         if matches!(
-            this.tcx.sess.target.os,
+            ecx.tcx.sess.target.os,
             Os::Linux | Os::Android | Os::FreeBsd | Os::Solaris | Os::Illumos
         ) {
             // SOCK_NONBLOCK and SOCK_CLOEXEC only exist on Linux, Android, FreeBSD,
             // Solaris, and Illumos targets.
-            let sock_nonblock = this.eval_libc_i32("SOCK_NONBLOCK");
-            let sock_cloexec = this.eval_libc_i32("SOCK_CLOEXEC");
-            if flags & sock_nonblock == sock_nonblock {
-                is_non_block = true;
-                flags &= !sock_nonblock;
-            }
-            if flags & sock_cloexec == sock_cloexec {
-                // We don't support `exec` so we can ignore this.
-                flags &= !sock_cloexec;
-            }
+            is_non_block = flags.take(ecx.eval_libc_i32("SOCK_NONBLOCK"));
+            is_cloexec = flags.take(ecx.eval_libc_i32("SOCK_CLOEXEC"));
         }
+        // The remaining bits are the type.
+        let type_ = flags.into_inner();
 
-        let family = if domain == this.eval_libc_i32("AF_INET") {
+        let family = if domain == ecx.eval_libc_i32("AF_INET") {
             socket2::Domain::IPV4
-        } else if domain == this.eval_libc_i32("AF_INET6") {
+        } else if domain == ecx.eval_libc_i32("AF_INET6") {
             socket2::Domain::IPV6
         } else {
             throw_unsup_format!(
@@ -273,37 +270,35 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
             );
         };
 
-        let fd_result = if flags == this.eval_libc_i32("SOCK_STREAM") {
-            if ![0, this.eval_libc_i32("IPPROTO_TCP")].contains(&protocol) {
+        let fd_result = if type_ == ecx.eval_libc_i32("SOCK_STREAM") {
+            if ![0, ecx.eval_libc_i32("IPPROTO_TCP")].contains(&protocol) {
                 throw_unsup_format!(
                     "socket: socket protocol {protocol} is unsupported for \
                     streaming socket, only IPPROTO_TCP and 0 are allowed"
                 );
             }
 
-            TcpSocket::new(family, is_non_block, this).map(|fd| fd.as_unix())
-        } else if flags == this.eval_libc_i32("SOCK_DGRAM") {
-            if ![0, this.eval_libc_i32("IPPROTO_UDP")].contains(&protocol) {
+            TcpSocket::new(family, is_non_block, ecx).map(|fd| fd.as_unix())
+        } else if type_ == ecx.eval_libc_i32("SOCK_DGRAM") {
+            if ![0, ecx.eval_libc_i32("IPPROTO_UDP")].contains(&protocol) {
                 throw_unsup_format!(
                     "socket: socket protocol {protocol} is unsupported for \
                     datagram socket, only IPPROTO_UDP and 0 are allowed"
                 );
             }
 
-            UdpSocket::new(family, is_non_block, this).map(|fd| fd.as_unix())
+            UdpSocket::new(family, is_non_block, ecx).map(|fd| fd.as_unix())
         } else {
             throw_unsup_format!(
-                "socket: type {:#x} is unsupported, only SOCK_STREAM, \
-                SOCK_DGRAM, SOCK_CLOEXEC and SOCK_NONBLOCK are allowed",
-                flags
+                "socket: type {type_:#x} is unsupported, only SOCK_STREAM and SOCK_DGRAM are allowed",
             );
         };
         let fd = match fd_result {
             Ok(fd) => fd,
-            Err(e) => return this.set_errno_and_return_neg1_i32(e),
+            Err(e) => return ecx.set_errno_and_return_neg1_i32(e),
         };
-        let Some(fd_num) = this.machine.fds.insert(fd) else {
-            return this.set_errno_and_return_neg1_i32(LibcError("EMFILE"));
+        let Some(fd_num) = ecx.machine.fds.insert(fd, FileDescriptorFlags { is_cloexec }) else {
+            return ecx.set_errno_and_return_neg1_i32(LibcError("EMFILE"));
         };
         interp_ok(Scalar::from_i32(fd_num))
     }
@@ -314,112 +309,87 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         address: &OpTy<'tcx>,
         address_len: &OpTy<'tcx>,
     ) -> InterpResult<'tcx, Scalar> {
-        let this = self.eval_context_mut();
+        let ecx = self.eval_context_mut();
 
-        let socket = this.read_scalar(socket)?.to_i32()?;
-        let address = match this.read_socket_address(address, address_len, "bind")? {
+        let socket = ecx.read_scalar(socket)?.to_i32()?;
+        let address = match ecx.read_socket_address(address, address_len, "bind")? {
             Ok(addr) => addr,
-            Err(e) => return this.set_errno_and_return_neg1_i32(e),
+            Err(e) => return ecx.set_errno_and_return_neg1_i32(e),
         };
 
         // Get the file handle
-        let Some(fd) = this.machine.fds.get(socket) else {
-            return this.set_errno_and_return_neg1_i32(LibcError("EBADF"));
+        let Some(fd) = ecx.machine.fds.get(socket) else {
+            return ecx.set_errno_and_return_neg1_i32(LibcError("EBADF"));
         };
 
         let Some(socket) = fd.as_unix().as_socket() else {
-            return this.set_errno_and_return_neg1_i32(LibcError("ENOTSOCK"));
+            return ecx.set_errno_and_return_neg1_i32(LibcError("ENOTSOCK"));
         };
 
-        match socket.bind(this.machine.communicate(), address, this)? {
+        match socket.bind(ecx.machine.communicate(), address, ecx)? {
             Ok(_) => interp_ok(Scalar::from_i32(0)),
-            Err(e) => this.set_errno_and_return_neg1_i32(e),
+            Err(e) => ecx.set_errno_and_return_neg1_i32(e),
         }
     }
 
     fn listen(&mut self, socket: &OpTy<'tcx>, backlog: &OpTy<'tcx>) -> InterpResult<'tcx, Scalar> {
-        let this = self.eval_context_mut();
+        let ecx = self.eval_context_mut();
 
-        let socket = this.read_scalar(socket)?.to_i32()?;
-        let backlog = this.read_scalar(backlog)?.to_i32()?;
+        let socket = ecx.read_scalar(socket)?.to_i32()?;
+        let backlog = ecx.read_scalar(backlog)?.to_i32()?;
 
         // Get the file handle
-        let Some(fd) = this.machine.fds.get(socket) else {
-            return this.set_errno_and_return_neg1_i32(LibcError("EBADF"));
+        let Some(fd) = ecx.machine.fds.get(socket) else {
+            return ecx.set_errno_and_return_neg1_i32(LibcError("EBADF"));
         };
 
         let Some(socket) = fd.as_unix().as_socket() else {
-            return this.set_errno_and_return_neg1_i32(LibcError("ENOTSOCK"));
+            return ecx.set_errno_and_return_neg1_i32(LibcError("ENOTSOCK"));
         };
 
-        match socket.listen(this.machine.communicate(), backlog, this)? {
+        match socket.listen(ecx.machine.communicate(), backlog, ecx)? {
             Ok(_) => interp_ok(Scalar::from_i32(0)),
-            Err(e) => this.set_errno_and_return_neg1_i32(e),
+            Err(e) => ecx.set_errno_and_return_neg1_i32(e),
         }
     }
 
-    /// For more information on the arguments see the accept manpage:
-    /// <https://linux.die.net/man/2/accept4>
+    declare_shim! {
+        name: accept,
+        sig: extern "C" fn(i32, *libc::sockaddr, *libc::socklen_t) -> i32,
+        call: |ecx, args, dest| ecx.accept4(args, /* flags */ None, dest)
+    }
+    declare_shim! {
+        name: accept4,
+        sig: extern "C" fn(i32, *libc::sockaddr, *libc::socklen_t, i32) -> i32,
+        call: |ecx, [args @ .., flags], dest| ecx.accept4(args, Some(flags), dest)
+    }
     fn accept4(
         &mut self,
-        socket: &OpTy<'tcx>,
-        address: &OpTy<'tcx>,
-        address_len: &OpTy<'tcx>,
+        [socket, address, address_len]: [&OpTy<'tcx>; 3],
         flags: Option<&OpTy<'tcx>>,
-        // Location where the output scalar is written to.
         dest: &MPlaceTy<'tcx>,
     ) -> InterpResult<'tcx> {
-        let this = self.eval_context_mut();
+        let ecx = self.eval_context_mut();
 
-        let socket = this.read_scalar(socket)?.to_i32()?;
-        let address_ptr = this.read_pointer(address)?;
-        let address_len_place = this.deref_pointer(address_len)?;
-        let mut flags =
-            if let Some(flags) = flags { this.read_scalar(flags)?.to_i32()? } else { 0 };
+        let socket = ecx.read_scalar(socket)?.to_i32()?;
+        let address_ptr = ecx.read_pointer(address)?;
+        let address_len_place = ecx.deref_pointer(address_len)?;
+        let flags = if let Some(flags) = flags { ecx.read_scalar(flags)?.to_i32()? } else { 0 };
 
         // Get the file handle
-        let Some(fd) = this.machine.fds.get(socket) else {
-            return this.set_errno_and_return_neg1(LibcError("EBADF"), dest);
+        let Some(fd) = ecx.machine.fds.get(socket) else {
+            return ecx.set_errno_and_return_neg1(LibcError("EBADF"), dest);
         };
 
         let Some(socket) = fd.as_unix().as_socket() else {
-            return this.set_errno_and_return_neg1(LibcError("ENOTSOCK"), dest);
+            return ecx.set_errno_and_return_neg1(LibcError("ENOTSOCK"), dest);
         };
-
-        let mut is_client_sock_nonblock = false;
-
-        // Interpret the flag. Every flag we recognize is "subtracted" from `flags`, so
-        // if there is anything left at the end, that's an unsupported flag.
-        if matches!(
-            this.tcx.sess.target.os,
-            Os::Linux | Os::Android | Os::FreeBsd | Os::Solaris | Os::Illumos
-        ) {
-            // SOCK_NONBLOCK and SOCK_CLOEXEC only exist on Linux, Android, FreeBSD,
-            // Solaris, and Illumos targets.
-            let sock_nonblock = this.eval_libc_i32("SOCK_NONBLOCK");
-            let sock_cloexec = this.eval_libc_i32("SOCK_CLOEXEC");
-            if flags & sock_nonblock == sock_nonblock {
-                is_client_sock_nonblock = true;
-                flags &= !sock_nonblock;
-            }
-            if flags & sock_cloexec == sock_cloexec {
-                // We don't support `exec` so we can ignore this.
-                flags &= !sock_cloexec;
-            }
-        }
-
-        if flags != 0 {
-            throw_unsup_format!(
-                "accept4: flag {flags:#x} is unsupported, only SOCK_CLOEXEC \
-                and SOCK_NONBLOCK are allowed",
-            );
-        }
 
         let dest = dest.clone();
         socket.accept(
-            this.machine.communicate(),
-            is_client_sock_nonblock,
-            this,
+            ecx.machine.communicate(),
+            flags,
+            ecx,
             callback!(
                 @capture<'tcx> {
                     address_ptr: Pointer,
@@ -438,11 +408,11 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
                         ecx.write_socket_address(Some(&address), address_ptr, &address_len_place)?;
                     }
 
-                    // We need to create the scalar using the destination size since
+                    // We need to write the FD using the destination size since
                     // `syscall(SYS_accept4, ...)` returns a long which doesn't match
                     // the int returned from the `accept`/`accept4` syscalls.
                     // See <https://man7.org/linux/man-pages/man2/syscall.2.html>.
-                    ecx.write_scalar(Scalar::from_int(client_sockfd, dest.layout.size), &dest)
+                    ecx.write_int(client_sockfd, &dest)
                 }
             ),
         )
@@ -456,29 +426,29 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         // Location where the output scalar is written to.
         dest: &MPlaceTy<'tcx>,
     ) -> InterpResult<'tcx> {
-        let this = self.eval_context_mut();
+        let ecx = self.eval_context_mut();
 
-        let socket = this.read_scalar(socket)?.to_i32()?;
-        let address = match this.read_socket_address(address, address_len, "connect")? {
+        let socket = ecx.read_scalar(socket)?.to_i32()?;
+        let address = match ecx.read_socket_address(address, address_len, "connect")? {
             Ok(address) => address,
-            Err(e) => return this.set_errno_and_return_neg1(e, dest),
+            Err(e) => return ecx.set_errno_and_return_neg1(e, dest),
         };
 
         // Get the file handle
-        let Some(fd) = this.machine.fds.get(socket) else {
-            return this.set_errno_and_return_neg1(LibcError("EBADF"), dest);
+        let Some(fd) = ecx.machine.fds.get(socket) else {
+            return ecx.set_errno_and_return_neg1(LibcError("EBADF"), dest);
         };
 
         let Some(socket) = fd.as_unix().as_socket() else {
-            return this.set_errno_and_return_neg1(LibcError("ENOTSOCK"), dest);
+            return ecx.set_errno_and_return_neg1(LibcError("ENOTSOCK"), dest);
         };
 
         let dest = dest.clone();
 
         socket.connect(
-            this.machine.communicate(),
+            ecx.machine.communicate(),
             address,
-            this,
+            ecx,
             callback!(
                 @capture<'tcx> {
                     dest: MPlaceTy<'tcx>
@@ -499,32 +469,30 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         // Location where the output scalar is written to.
         dest: &MPlaceTy<'tcx>,
     ) -> InterpResult<'tcx> {
-        let this = self.eval_context_mut();
+        let ecx = self.eval_context_mut();
 
-        let socket = this.read_scalar(socket)?.to_i32()?;
-        let buffer_ptr = this.read_pointer(buffer)?;
-        let length = this.read_target_usize(length)?;
-        let mut flags = this.read_scalar(flags)?.to_i32()?;
+        let socket = ecx.read_scalar(socket)?.to_i32()?;
+        let buffer_ptr = ecx.read_pointer(buffer)?;
+        let length = ecx.read_target_usize(length)?;
+        let flags = ecx.read_scalar(flags)?.to_i32()?;
 
         let dest_addr = match dest_addr {
             Some((dest_addr, dest_addr_len)) => {
-                let dest_addr_ptr = this.read_pointer(dest_addr)?;
-                let socklen_layout = this.libc_ty_layout("socklen_t");
-                let dest_addr_len_int =
-                    this.read_scalar(dest_addr_len)?.to_uint(socklen_layout.size)?;
+                let dest_addr_ptr = ecx.read_pointer(dest_addr)?;
+                let dest_addr_len_int = ecx.read_int::<u64>(dest_addr_len)?;
 
                 // POSIX says the destination is entirely ignored for TCP sockets, but that does not
                 // match reality, so we eagerly read the destination when one is given.
-                if this.ptr_is_null(dest_addr_ptr)? || dest_addr_len_int == 0 {
+                if ecx.ptr_is_null(dest_addr_ptr)? || dest_addr_len_int == 0 {
                     // If the address pointer is a nullptr or the address length is zero we ignore
                     // the destination address. BSDs return EINVAL when the address length is zero
                     // and the address pointer is an invalid pointer; that is so far away from what
                     // POSIX documents for TCP sockets that we do not try to emulate it.
                     None
                 } else {
-                    match this.read_socket_address(dest_addr, dest_addr_len, "sendto")? {
+                    match ecx.read_socket_address(dest_addr, dest_addr_len, "sendto")? {
                         Ok(dest_addr) => Some(dest_addr),
-                        Err(e) => return this.set_errno_and_return_neg1(e, dest),
+                        Err(e) => return ecx.set_errno_and_return_neg1(e, dest),
                     }
                 }
             }
@@ -532,65 +500,99 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         };
 
         // Get the file handle
-        let Some(fd) = this.machine.fds.get(socket) else {
-            return this.set_errno_and_return_neg1(LibcError("EBADF"), dest);
+        let Some(fd) = ecx.machine.fds.get(socket) else {
+            return ecx.set_errno_and_return_neg1(LibcError("EBADF"), dest);
         };
 
         let Some(socket) = fd.as_unix().as_socket() else {
-            return this.set_errno_and_return_neg1(LibcError("ENOTSOCK"), dest);
+            return ecx.set_errno_and_return_neg1(LibcError("ENOTSOCK"), dest);
         };
 
-        let mut is_non_block = false;
-
-        // Interpret the flag. Every flag we recognize is "subtracted" from `flags`, so
-        // if there is anything left at the end, that's an unsupported flag.
-        if matches!(
-            this.tcx.sess.target.os,
-            Os::Linux | Os::Android | Os::FreeBsd | Os::Solaris | Os::Illumos
-        ) {
-            // MSG_NOSIGNAL and MSG_DONTWAIT only exist on Linux, Android, FreeBSD,
-            // Solaris, and Illumos targets.
-            let msg_nosignal = this.eval_libc_i32("MSG_NOSIGNAL");
-            let msg_dontwait = this.eval_libc_i32("MSG_DONTWAIT");
-            if flags & msg_nosignal == msg_nosignal {
-                // This is only needed to ensure that no EPIPE signal is sent when
-                // trying to send into a stream which is no longer connected.
-                // Since we don't support signals, we can ignore this.
-                flags &= !msg_nosignal;
-            }
-            if flags & msg_dontwait == msg_dontwait {
-                flags &= !msg_dontwait;
-                is_non_block = true;
-            }
-        }
-
-        if flags != 0 {
-            throw_unsup_format!(
-                "send: flag {flags:#x} is unsupported, only MSG_NOSIGNAL and MSG_DONTWAIT are allowed",
-            );
-        }
-
-        let dest = dest.clone();
-
-        socket.send(
-            this.machine.communicate(),
-            buffer_ptr,
-            length,
-            is_non_block,
-            dest_addr,
-            this,
-            callback!(
-                @capture<'tcx> {
-                    dest: MPlaceTy<'tcx>,
-                } |ecx, result: Result<u64, IoError>| {
-                    match result {
-                        Ok(bytes_sent) =>
-                            ecx.write_scalar(Scalar::from_target_isize(bytes_sent.try_into().unwrap(), ecx), &dest),
-                        Err(e) => ecx.set_errno_and_return_neg1(e, &dest)
-                    }
-                }
-            )
+        ecx.send_shared(
+            socket, buffer_ptr, length, flags, dest_addr, dest, /* cleanup */ None, "`send`",
         )
+    }
+
+    declare_shim! {
+        name: sendmsg,
+        sig: extern "C" fn(i32, *libc::msghdr, i32) -> libc::ssize_t,
+    }
+    declare_shim! {
+        name: __xnet_sendmsg,
+        sig: extern "C" fn(i32, *libc::msghdr, i32) -> libc::ssize_t,
+        available_on: |tcx| matches!(tcx.sess.target.os, Os::Illumos | Os::Solaris),
+        call: |ecx, args, dest| ecx.sendmsg(args, dest)
+    }
+    fn sendmsg(
+        &mut self,
+        [socket, message, flags]: [&OpTy<'tcx>; 3],
+        dest: &MPlaceTy<'tcx>,
+    ) -> InterpResult<'tcx> {
+        let ecx = self.eval_context_mut();
+
+        let socket = ecx.read_scalar(socket)?.to_i32()?;
+        let message = ecx.deref_pointer(message)?;
+        let flags = ecx.read_scalar(flags)?.to_i32()?;
+
+        let dest_addr_ptr_mplace = ecx.project_field_named(&message, "msg_name")?;
+        let dest_addr_ptr = ecx.read_pointer(&dest_addr_ptr_mplace)?;
+        let dest_addr_len_mplace = ecx.project_field_named(&message, "msg_namelen")?;
+        let dest_addr_len = ecx.read_int::<u64>(&dest_addr_len_mplace)?;
+
+        if !ecx.ptr_is_null(dest_addr_ptr)? || dest_addr_len != 0 {
+            // FIXME: Currently we don't have an use-case to support explicit destination
+            // addresses, thus it's unsupported until someone files an issue.
+            throw_unsup_format!("sendmsg: specifying a destination address is unsupported")
+        }
+
+        let iov_ptr_mplace = ecx.project_field_named(&message, "msg_iov")?;
+        let iov_ptr = ecx.read_pointer(&iov_ptr_mplace)?;
+        let iov_len_mplace = ecx.project_field_named(&message, "msg_iovlen")?;
+        let iov_len = ecx.read_int::<i128>(&iov_len_mplace)?;
+
+        let Ok(iov_len) = u64::try_from(iov_len) else {
+            return ecx.set_errno_and_return_neg1(LibcError("EMSGSIZE"), dest);
+        };
+        let buffers = match ecx.read_iovec_array(iov_ptr, iov_len)? {
+            Ok(buffers_and_total_bytes) => buffers_and_total_bytes,
+            Err(e) => return ecx.set_errno_and_return_neg1(e, dest),
+        };
+
+        let control_ptr_mplace = ecx.project_field_named(&message, "msg_control")?;
+        let control_ptr = ecx.read_pointer(&control_ptr_mplace)?;
+        let control_len_mplace = ecx.project_field_named(&message, "msg_controllen")?;
+        let control_len = ecx.read_int::<u64>(&control_len_mplace)?;
+
+        if !ecx.ptr_is_null(control_ptr)? || control_len != 0 {
+            // FIXME: Currently we don't have an use-case to support ancillary data, thus
+            // it's unsupported until someone files an issue.
+            throw_unsup_format!("sendmsg: ancillary data is not supported")
+        }
+
+        let flags_mplace = ecx.project_field_named(&message, "msg_flags")?;
+        // POSIX specifies that the `msg_flags` field should be ignored.
+        let _flags = ecx.read_scalar(&flags_mplace)?.to_i32()?;
+
+        // Get the file handle.
+        let Some(fd) = ecx.machine.fds.get(socket) else {
+            return ecx.set_errno_and_return_neg1(LibcError("EBADF"), dest);
+        };
+        let Some(socket) = fd.as_unix().as_socket() else {
+            return ecx.set_errno_and_return_neg1(LibcError("ENOTSOCK"), dest);
+        };
+
+        ecx.write_vectored_helper(buffers, |ecx, buffer_ptr, buffer_len, cleanup| {
+            ecx.send_shared(
+                socket,
+                buffer_ptr,
+                buffer_len,
+                flags,
+                /* dest_addr */ None,
+                dest,
+                Some(cleanup),
+                "`sendmsg`",
+            )
+        })
     }
 
     fn recv(
@@ -603,79 +605,54 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         // Location where the output scalar is written to.
         dest: &MPlaceTy<'tcx>,
     ) -> InterpResult<'tcx> {
-        let this = self.eval_context_mut();
+        let ecx = self.eval_context_mut();
 
-        let socket = this.read_scalar(socket)?.to_i32()?;
-        let buffer_ptr = this.read_pointer(buffer)?;
-        let length = this.read_target_usize(length)?;
-        let mut flags = this.read_scalar(flags)?.to_i32()?;
+        let socket = ecx.read_scalar(socket)?.to_i32()?;
+        let buffer_ptr = ecx.read_pointer(buffer)?;
+        let length = ecx.read_target_usize(length)?;
+        let flags = ecx.read_scalar(flags)?.to_i32()?;
 
         let dest_addr = match dest_addr {
-            Some((addr, addr_len)) =>
-                Some((this.read_pointer(addr)?, this.deref_pointer(addr_len)?)),
+            Some((addr, addr_len)) => Some((ecx.read_pointer(addr)?, ecx.deref_pointer(addr_len)?)),
             None => None,
         };
 
         // Get the file handle
-        let Some(fd) = this.machine.fds.get(socket) else {
-            return this.set_errno_and_return_neg1(LibcError("EBADF"), dest);
+        let Some(fd) = ecx.machine.fds.get(socket) else {
+            return ecx.set_errno_and_return_neg1(LibcError("EBADF"), dest);
         };
 
         let Some(socket) = fd.as_unix().as_socket() else {
-            return this.set_errno_and_return_neg1(LibcError("ENOTSOCK"), dest);
+            return ecx.set_errno_and_return_neg1(LibcError("ENOTSOCK"), dest);
         };
 
+        // Interpret the flags.
+        let mut flags = Flags(flags);
         let mut is_peek = false;
         let mut is_non_block = false;
-
-        // Interpret the flag. Every flag we recognize is "subtracted" from `flags`, so
-        // if there is anything left at the end, that's an unsupported flag.
-
-        let msg_peek = this.eval_libc_i32("MSG_PEEK");
-        if flags & msg_peek == msg_peek {
+        if flags.take(ecx.eval_libc_i32("MSG_PEEK")) {
             is_peek = true;
-            flags &= !msg_peek;
         }
-
-        if matches!(this.tcx.sess.target.os, Os::Linux | Os::Android | Os::FreeBsd | Os::Illumos) {
-            // MSG_CMSG_CLOEXEC only exists on Linux, Android, FreeBSD,
-            // and Illumos targets.
-            let msg_cmsg_cloexec = this.eval_libc_i32("MSG_CMSG_CLOEXEC");
-            if flags & msg_cmsg_cloexec == msg_cmsg_cloexec {
-                // We don't support `exec` so we can ignore this.
-                flags &= !msg_cmsg_cloexec;
-            }
-        }
-
         if matches!(
-            this.tcx.sess.target.os,
+            ecx.tcx.sess.target.os,
             Os::Linux | Os::Android | Os::FreeBsd | Os::Solaris | Os::Illumos
         ) {
-            // MSG_DONTWAIT only exists on Linux, Android, FreeBSD,
-            // Solaris, and Illumos targets.
-            let msg_dontwait = this.eval_libc_i32("MSG_DONTWAIT");
-            if flags & msg_dontwait == msg_dontwait {
-                flags &= !msg_dontwait;
+            // MSG_DONTWAIT only exists on Linux, Android, FreeBSD, Solaris, and Illumos targets.
+            if flags.take(ecx.eval_libc_i32("MSG_DONTWAIT")) {
                 is_non_block = true;
             }
         }
-
-        if flags != 0 {
-            throw_unsup_format!(
-                "recv: flag {flags:#x} is unsupported, only MSG_PEEK, MSG_DONTWAIT \
-                and MSG_CMSG_CLOEXEC are allowed",
-            );
-        }
+        flags.check_empty("`recv`")?;
 
         let dest = dest.clone();
 
         socket.recv(
-            this.machine.communicate(),
+            ecx.machine.communicate(),
             buffer_ptr,
             length,
             is_peek,
             is_non_block,
-            this,
+            ecx,
             callback!(
                 @capture<'tcx> {
                     dest_addr: Option<(Pointer, MPlaceTy<'tcx>)>,
@@ -714,36 +691,36 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         option_value: &OpTy<'tcx>,
         option_len: &OpTy<'tcx>,
     ) -> InterpResult<'tcx, Scalar> {
-        let this = self.eval_context_mut();
+        let ecx = self.eval_context_mut();
 
-        let socket = this.read_scalar(socket)?.to_i32()?;
-        let level = this.read_scalar(level)?.to_i32()?;
-        let option_name = this.read_scalar(option_name)?.to_i32()?;
-        let option_value_ptr = this.read_pointer(option_value)?;
-        let Some(option_len) = this.read_socklen(option_len)? else {
-            return this.set_errno_and_return_neg1_i32(LibcError("EINVAL"));
+        let socket = ecx.read_scalar(socket)?.to_i32()?;
+        let level = ecx.read_scalar(level)?.to_i32()?;
+        let option_name = ecx.read_scalar(option_name)?.to_i32()?;
+        let option_value_ptr = ecx.read_pointer(option_value)?;
+        let Ok(option_len) = u64::try_from(ecx.read_int::<i128>(option_len)?) else {
+            return ecx.set_errno_and_return_neg1_i32(LibcError("EINVAL"));
         };
 
         // Check that the buffer has (at least) the given size.
-        this.check_ptr_access(
+        ecx.check_ptr_access(
             option_value_ptr,
             Size::from_bytes(option_len),
             CheckInAllocMsg::MemoryAccess,
         )?;
 
         // Get the file handle
-        let Some(fd) = this.machine.fds.get(socket) else {
-            return this.set_errno_and_return_neg1_i32(LibcError("EBADF"));
+        let Some(fd) = ecx.machine.fds.get(socket) else {
+            return ecx.set_errno_and_return_neg1_i32(LibcError("EBADF"));
         };
 
         let Some(socket) = fd.as_unix().as_socket() else {
-            return this.set_errno_and_return_neg1_i32(LibcError("ENOTSOCK"));
+            return ecx.set_errno_and_return_neg1_i32(LibcError("ENOTSOCK"));
         };
 
-        let result = socket.setsockopt(level, option_name, option_value_ptr, option_len, this)?;
+        let result = socket.setsockopt(level, option_name, option_value_ptr, option_len, ecx)?;
         match result {
             Ok(_) => interp_ok(Scalar::from_i32(0)),
-            Err(e) => this.set_errno_and_return_neg1_i32(e),
+            Err(e) => ecx.set_errno_and_return_neg1_i32(e),
         }
     }
 
@@ -753,44 +730,42 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         level: &OpTy<'tcx>,
         option_name: &OpTy<'tcx>,
         option_value: &OpTy<'tcx>,
-        option_len: &OpTy<'tcx>,
+        option_len_ptr: &OpTy<'tcx>,
     ) -> InterpResult<'tcx, Scalar> {
-        let this = self.eval_context_mut();
+        let ecx = self.eval_context_mut();
 
-        let socket = this.read_scalar(socket)?.to_i32()?;
-        let level = this.read_scalar(level)?.to_i32()?;
-        let option_name = this.read_scalar(option_name)?.to_i32()?;
+        let socket = ecx.read_scalar(socket)?.to_i32()?;
+        let level = ecx.read_scalar(level)?.to_i32()?;
+        let option_name = ecx.read_scalar(option_name)?.to_i32()?;
         // These two pointers are used to return the value: `len_ptr` initially stores how much space
         // is available. If the actual value fits into that space, it is written to
         // `value_ptr` and `len_ptr` is updated to represent how many bytes
         // were actually written. If the value does not fit, it is silently truncated.
         // Also see <https://pubs.opengroup.org/onlinepubs/9799919799/functions/getsockopt.html>.
-        let option_value_ptr = this.read_pointer(option_value)?;
-        let option_len_ptr = this.read_pointer(option_len)?;
+        let option_value_ptr = ecx.read_pointer(option_value)?;
+        let option_len_place = ecx.deref_pointer(option_len_ptr)?;
 
         // Get the file handle
-        let Some(fd) = this.machine.fds.get(socket) else {
-            return this.set_errno_and_return_neg1_i32(LibcError("EBADF"));
+        let Some(fd) = ecx.machine.fds.get(socket) else {
+            return ecx.set_errno_and_return_neg1_i32(LibcError("EBADF"));
         };
 
         let Some(socket) = fd.as_unix().as_socket() else {
-            return this.set_errno_and_return_neg1_i32(LibcError("ENOTSOCK"));
+            return ecx.set_errno_and_return_neg1_i32(LibcError("ENOTSOCK"));
         };
 
-        if this.ptr_is_null(option_value_ptr)? || this.ptr_is_null(option_len_ptr)? {
+        if ecx.ptr_is_null(option_value_ptr)? || ecx.ptr_is_null(option_len_place.ptr())? {
             // This socket option returns a value and thus we need to return EFAULT
             // when either the value or the length pointers are null pointers.
-            return this.set_errno_and_return_neg1_i32(LibcError("EFAULT"));
+            return ecx.set_errno_and_return_neg1_i32(LibcError("EFAULT"));
         }
 
-        let socklen_layout = this.libc_ty_layout("socklen_t");
-        let option_len_ptr_mplace = this.ptr_to_mplace(option_len_ptr, socklen_layout);
-        let Some(option_len) = this.read_socklen(&option_len_ptr_mplace)? else {
-            return this.set_errno_and_return_neg1_i32(LibcError("EINVAL"));
+        let Ok(option_len) = u64::try_from(ecx.read_int::<i128>(&option_len_place)?) else {
+            return ecx.set_errno_and_return_neg1_i32(LibcError("EINVAL"));
         };
 
         // Check that the buffer has (at least) the given size.
-        this.check_ptr_access(
+        ecx.check_ptr_access(
             option_value_ptr,
             Size::from_bytes(option_len),
             CheckInAllocMsg::MemoryAccess,
@@ -798,15 +773,19 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
 
         // `socket.getsockopt` returns a temporary buffer as `option_value_ptr` might not point
         // to a large enough buffer, in which case we have to truncate.
-        let value_mplace = match socket.getsockopt(level, option_name, this)? {
+        let value_mplace = match socket.getsockopt(level, option_name, ecx)? {
             Ok(value_mplace) => value_mplace,
-            Err(e) => return this.set_errno_and_return_neg1_i32(e),
+            Err(e) => return ecx.set_errno_and_return_neg1_i32(e),
         };
+
+        // Ensure that the alignment of the user-provided output buffer matches the alignment
+        // of the temporary buffer returned from `socket.getsockopt`.
+        ecx.check_ptr_align(option_value_ptr, value_mplace.layout.align)?;
 
         // Truncated size of the output value.
         let output_value_len = value_mplace.layout.size.min(Size::from_bytes(option_len));
         // Copy the truncated value into the buffer pointed to by `option_value_ptr`.
-        this.mem_copy(
+        ecx.mem_copy(
             value_mplace.ptr(),
             option_value_ptr,
             // Truncate the value to fit the provided buffer.
@@ -817,14 +796,11 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         )?;
         // Deallocate the value buffer as it was only needed to store the value and
         // copy it into the buffer pointed to by `option_value_ptr`.
-        this.deallocate_ptr(value_mplace.ptr(), None, MemoryKind::Stack)?;
+        ecx.deallocate_ptr(value_mplace.ptr(), None, MemoryKind::Stack)?;
 
         // On output, the length pointer contains the amount of bytes written -- not the size
         // of the value before truncation.
-        this.write_scalar(
-            Scalar::from_uint(output_value_len.bytes(), socklen_layout.size),
-            &option_len_ptr_mplace,
-        )?;
+        ecx.write_int(output_value_len.bytes(), &option_len_place)?;
 
         interp_ok(Scalar::from_i32(0))
     }
@@ -835,27 +811,27 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         address: &OpTy<'tcx>,
         address_len: &OpTy<'tcx>,
     ) -> InterpResult<'tcx, Scalar> {
-        let this = self.eval_context_mut();
+        let ecx = self.eval_context_mut();
 
-        let socket = this.read_scalar(socket)?.to_i32()?;
-        let address_ptr = this.read_pointer(address)?;
-        let address_len_place = this.deref_pointer(address_len)?;
+        let socket = ecx.read_scalar(socket)?.to_i32()?;
+        let address_ptr = ecx.read_pointer(address)?;
+        let address_len_place = ecx.deref_pointer(address_len)?;
 
         // Get the file handle
-        let Some(fd) = this.machine.fds.get(socket) else {
-            return this.set_errno_and_return_neg1_i32(LibcError("EBADF"));
+        let Some(fd) = ecx.machine.fds.get(socket) else {
+            return ecx.set_errno_and_return_neg1_i32(LibcError("EBADF"));
         };
 
         let Some(socket) = fd.as_unix().as_socket() else {
-            return this.set_errno_and_return_neg1_i32(LibcError("ENOTSOCK"));
+            return ecx.set_errno_and_return_neg1_i32(LibcError("ENOTSOCK"));
         };
 
-        let address = match socket.getsockname(this.machine.communicate(), this)? {
+        let address = match socket.getsockname(ecx.machine.communicate(), ecx)? {
             Ok(address) => address,
-            Err(e) => return this.set_errno_and_return_neg1_i32(e),
+            Err(e) => return ecx.set_errno_and_return_neg1_i32(e),
         };
 
-        this.write_socket_address(Some(&address), address_ptr, &address_len_place)
+        ecx.write_socket_address(Some(&address), address_ptr, &address_len_place)
             .map(|()| Scalar::from_i32(0))
     }
 
@@ -867,26 +843,26 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         // Location where the output scalar is written to.
         dest: &MPlaceTy<'tcx>,
     ) -> InterpResult<'tcx> {
-        let this = self.eval_context_mut();
+        let ecx = self.eval_context_mut();
 
-        let socket = this.read_scalar(socket)?.to_i32()?;
-        let address_ptr = this.read_pointer(address)?;
-        let address_len_place = this.deref_pointer(address_len)?;
+        let socket = ecx.read_scalar(socket)?.to_i32()?;
+        let address_ptr = ecx.read_pointer(address)?;
+        let address_len_place = ecx.deref_pointer(address_len)?;
 
         // Get the file handle
-        let Some(fd) = this.machine.fds.get(socket) else {
-            return this.set_errno_and_return_neg1(LibcError("EBADF"), dest);
+        let Some(fd) = ecx.machine.fds.get(socket) else {
+            return ecx.set_errno_and_return_neg1(LibcError("EBADF"), dest);
         };
 
         let Some(socket) = fd.as_unix().as_socket() else {
-            return this.set_errno_and_return_neg1(LibcError("ENOTSOCK"), dest);
+            return ecx.set_errno_and_return_neg1(LibcError("ENOTSOCK"), dest);
         };
 
         let dest = dest.clone();
 
         socket.getpeername(
-            this.machine.communicate(),
-            this,
+            ecx.machine.communicate(),
+            ecx,
             callback!(
                 @capture<'tcx> {
                     address_ptr: Pointer,
@@ -910,35 +886,35 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
     }
 
     fn shutdown(&mut self, socket: &OpTy<'tcx>, how: &OpTy<'tcx>) -> InterpResult<'tcx, Scalar> {
-        let this = self.eval_context_mut();
+        let ecx = self.eval_context_mut();
 
-        let socket = this.read_scalar(socket)?.to_i32()?;
-        let how = this.read_scalar(how)?.to_i32()?;
+        let socket = ecx.read_scalar(socket)?.to_i32()?;
+        let how = ecx.read_scalar(how)?.to_i32()?;
 
         // Get the file handle
-        let Some(fd) = this.machine.fds.get(socket) else {
-            return this.set_errno_and_return_neg1_i32(LibcError("EBADF"));
+        let Some(fd) = ecx.machine.fds.get(socket) else {
+            return ecx.set_errno_and_return_neg1_i32(LibcError("EBADF"));
         };
 
         let Some(socket) = fd.as_unix().as_socket() else {
-            return this.set_errno_and_return_neg1_i32(LibcError("ENOTSOCK"));
+            return ecx.set_errno_and_return_neg1_i32(LibcError("ENOTSOCK"));
         };
 
-        let is_read_shutdown = how == this.eval_libc_i32("SHUT_RD");
-        let is_write_shutdown = how == this.eval_libc_i32("SHUT_WR");
-        let is_read_write_shutdown = how == this.eval_libc_i32("SHUT_RDWR");
+        let is_read_shutdown = how == ecx.eval_libc_i32("SHUT_RD");
+        let is_write_shutdown = how == ecx.eval_libc_i32("SHUT_WR");
+        let is_read_write_shutdown = how == ecx.eval_libc_i32("SHUT_RDWR");
 
         let how = match () {
             _ if is_read_shutdown => Shutdown::Read,
             _ if is_write_shutdown => Shutdown::Write,
             _ if is_read_write_shutdown => Shutdown::Both,
             // An invalid value was passed to `how`.
-            _ => return this.set_errno_and_return_neg1_i32(LibcError("EINVAL")),
+            _ => return ecx.set_errno_and_return_neg1_i32(LibcError("EINVAL")),
         };
 
-        match socket.shutdown(this.machine.communicate(), how, this)? {
+        match socket.shutdown(ecx.machine.communicate(), how, ecx)? {
             Ok(_) => interp_ok(Scalar::from_i32(0)),
-            Err(e) => this.set_errno_and_return_neg1_i32(e),
+            Err(e) => ecx.set_errno_and_return_neg1_i32(e),
         }
     }
 
@@ -1051,7 +1027,7 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
 
             let result = socket.with_socket_ref(|s| s.set_keepalive(keepalive)).map_err(|()| {
                 err_unsup_format!(
-                    "setsockopt: option SO_LINGER is unsupported for {}",
+                    "setsockopt: option SO_KEEPALIVE is unsupported for {}",
                     socket.name()
                 )
             })?;
@@ -1066,7 +1042,7 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
     /// contains the amount of bytes the value uses at `value_ptr`.
     /// `socket` is a [`socket2::SockRef`] to the underlying host socket of
     /// the shimmed socket.
-    fn set_ip_socket_option(
+    fn set_ipv4_socket_option(
         &self,
         option: i32,
         value_ptr: Pointer,
@@ -1091,34 +1067,50 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         throw_unsup_format!("setsockopt: option {option:#x} is unsupported for level IPPROTO_IP",);
     }
 
-    /// Set the `option` socket option on level IPPROTO_TCP for `socket`.
+    /// Set the `option` socket option on level IPPROTO_IPV6 for `socket`.
     /// `value_ptr` points to the new value of the socket option, and `value_len`
     /// contains the amount of bytes the value uses at `value_ptr`.
     /// `socket` is a [`socket2::SockRef`] to the underlying host socket of
     /// the shimmed socket.
-    fn set_tcp_socket_option(
+    /// `supports_multicast` specifies whether the protocol of `socket` supports
+    /// multicast transmissions or not.
+    fn set_ipv6_socket_option(
         &self,
         option: i32,
         value_ptr: Pointer,
         value_len: u64,
         socket: socket2::SockRef<'_>,
+        supports_multicast: bool,
     ) -> InterpResult<'tcx, Result<(), IoError>> {
         let ecx = self.eval_context_ref();
 
-        let opt_tcp_nodelay = ecx.eval_libc_i32("TCP_NODELAY");
+        let opt_ipv6_unicast_hops = ecx.eval_libc_i32("IPV6_UNICAST_HOPS");
+        let opt_ipv6_multicast_hops = ecx.eval_libc_i32("IPV6_MULTICAST_HOPS");
 
-        if option == opt_tcp_nodelay {
+        if option == opt_ipv6_unicast_hops || option == opt_ipv6_multicast_hops {
             if value_len != 4 {
-                // Option value should be C-int which is usually 4 bytes.
+                // Option value should be C-uint which is usually 4 bytes.
                 return interp_ok(Err(LibcError("EINVAL")));
             }
-            let option_value = ecx.ptr_to_mplace(value_ptr, ecx.machine.layouts.i32);
-            let nodelay = ecx.read_scalar(&option_value)?.to_i32()? != 0;
+            let option_value = ecx.ptr_to_mplace(value_ptr, ecx.machine.layouts.u32);
+            let hop_limit = ecx.read_scalar(&option_value)?.to_u32()?;
 
-            return interp_ok(socket.set_tcp_nodelay(nodelay).map_err(IoError::HostError));
+            if option == opt_ipv6_unicast_hops {
+                return interp_ok(
+                    socket.set_unicast_hops_v6(hop_limit).map_err(IoError::HostError),
+                );
+            } else if supports_multicast {
+                return interp_ok(
+                    socket.set_multicast_hops_v6(hop_limit).map_err(IoError::HostError),
+                );
+            } else {
+                // Attempting to set IPV6_MULTICAST_HOPS on a socket which does not support multicast
+                // results in a ENOPROTOOPT.
+                return interp_ok(Err(LibcError("ENOPROTOOPT")));
+            }
         }
 
-        throw_unsup_format!("setsockopt: option {option:#x} is unsupported for level IPPROTO_TCP");
+        throw_unsup_format!("setsockopt: option {option:#x} is unsupported for level IPPROTO_IPV6",);
     }
 
     /// Get the `option` socket option on level SOL_SOCKET for `socket`.
@@ -1242,7 +1234,7 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
     /// Get the `option` socket option on level IPPROTO_IP for `socket`.
     /// `socket` is a [`socket2::SockRef`] to the underlying host socket of
     /// the shimmed socket.
-    fn get_ip_socket_option(
+    fn get_ipv4_socket_option(
         &mut self,
         option: i32,
         socket: socket2::SockRef<'_>,
@@ -1266,30 +1258,127 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         throw_unsup_format!("getsockopt: option {option:#x} is unsupported for level IPPROTO_IP",);
     }
 
-    /// Get the `option` socket option on level IPPROTO_TCP for `socket`.
+    /// Get the `option` socket option on level IPPROTO_IPV6 for `socket`.
     /// `socket` is a [`socket2::SockRef`] to the underlying host socket of
     /// the shimmed socket.
-    fn get_tcp_socket_option(
+    /// `supports_multicast` specifies whether the protocol of `socket` supports
+    /// multicast transmissions or not.
+    fn get_ipv6_socket_option(
         &mut self,
         option: i32,
         socket: socket2::SockRef<'_>,
+        supports_multicast: bool,
     ) -> InterpResult<'tcx, Result<MPlaceTy<'tcx>, IoError>> {
         let ecx = self.eval_context_mut();
 
-        let opt_tcp_nodelay = ecx.eval_libc_i32("TCP_NODELAY");
+        let opt_ipv6_unicast_hops = ecx.eval_libc_i32("IPV6_UNICAST_HOPS");
+        let opt_ipv6_multicast_hops = ecx.eval_libc_i32("IPV6_MULTICAST_HOPS");
 
-        if option == opt_tcp_nodelay {
-            let nodelay = match socket.tcp_nodelay() {
-                Ok(nodelay) => nodelay,
+        if option == opt_ipv6_unicast_hops || option == opt_ipv6_multicast_hops {
+            let hops_result = if option == opt_ipv6_unicast_hops {
+                socket.unicast_hops_v6()
+            } else if supports_multicast {
+                socket.multicast_hops_v6()
+            } else {
+                // Attempting to read IPV6_MULTICAST_HOPS from a socket which does not support multicast
+                // results in a ENOPROTOOPT.
+                return interp_ok(Err(LibcError("ENOPROTOOPT")));
+            };
+
+            let hops = match hops_result {
+                Ok(hops) => hops,
                 Err(e) => return interp_ok(Err(IoError::HostError(e))),
             };
 
-            // Allocate new buffer on the stack with the `i32` layout.
-            let value_buffer = ecx.allocate(ecx.machine.layouts.i32, MemoryKind::Stack)?;
-            ecx.write_int(i32::from(nodelay), &value_buffer)?;
+            // Allocate new buffer on the stack with the `u32` layout.
+            let value_buffer = ecx.allocate(ecx.machine.layouts.u32, MemoryKind::Stack)?;
+            ecx.write_int(hops, &value_buffer)?;
             return interp_ok(Ok(value_buffer));
         }
 
-        throw_unsup_format!("getsockopt: option {option:#x} is unsupported for level IPPROTO_TCP");
+        throw_unsup_format!("getsockopt: option {option:#x} is unsupported for level IPPROTO_IPV6",);
+    }
+}
+
+impl<'tcx> EvalContextPrivExt<'tcx> for crate::MiriInterpCx<'tcx> {}
+trait EvalContextPrivExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
+    /// A shared `send` implementation which can be used by the `send` and `sendmsg` shims.
+    fn send_shared(
+        &mut self,
+        socket: FileDescriptionRef<dyn UnixSocketFileDescription>,
+        buffer: Pointer,
+        buffer_len: u64,
+        flags: i32,
+        dest_addr: Option<SocketAddr>,
+        dest: &MPlaceTy<'tcx>,
+        cleanup: Option<DynMachineCallback<'tcx, ()>>,
+        foreign_name: &'static str,
+    ) -> InterpResult<'tcx> {
+        let ecx = self.eval_context_mut();
+
+        let mut is_non_block = false;
+
+        let mut flags = Flags(flags);
+        if matches!(
+            ecx.tcx.sess.target.os,
+            Os::Linux | Os::Android | Os::FreeBsd | Os::Solaris | Os::Illumos
+        ) {
+            // MSG_NOSIGNAL and MSG_DONTWAIT only exist on Linux, Android, FreeBSD,
+            // Solaris, and Illumos targets.
+            if flags.take(ecx.eval_libc_i32("MSG_NOSIGNAL")) {
+                // This is only needed to ensure that no EPIPE signal is sent when
+                // trying to send into a stream which is no longer connected.
+                // Since we don't support signals, we can ignore this.
+            }
+            if flags.take(ecx.eval_libc_i32("MSG_DONTWAIT")) {
+                is_non_block = true;
+            }
+        }
+        flags.check_empty(foreign_name)?;
+
+        let dest = dest.clone();
+
+        socket.send(
+            ecx.machine.communicate(),
+            buffer,
+            buffer_len,
+            is_non_block,
+            dest_addr,
+            ecx,
+            callback!(
+                @capture<'tcx> {
+                    dest: MPlaceTy<'tcx>,
+                    cleanup: Option<DynMachineCallback<'tcx, ()>>,
+                } |ecx, result: Result<u64, IoError>| {
+                    if let Some(cleanup) = cleanup {
+                        cleanup.call(ecx, ())?;
+                    }
+                    match result {
+                        Ok(bytes_sent) =>
+                            ecx.write_scalar(Scalar::from_target_isize(bytes_sent.try_into().unwrap(), ecx), &dest),
+                        Err(e) => ecx.set_errno_and_return_neg1(e, &dest),
+                    }
+                }
+            )
+        )
+    }
+}
+
+/// Get the deadline for an action (e.g. reading or writing).
+/// When `is_non_block` is [`true`], the returned deadline is "now", i.e.,
+/// we wake up immediately if the action cannot be completed.
+/// If `action_timeout` is `Some(duration)`, the returned deadline is in the
+/// future, at now + `duration`. Otherwise, no deadline ([`None`]) is
+/// returned, indicating that the action can block indefinitely.
+pub(crate) fn socket_action_deadline<'tcx>(
+    ecx: &MiriInterpCx<'tcx>,
+    is_non_block: bool,
+    action_timeout: Option<Duration>,
+) -> Option<Deadline> {
+    if is_non_block {
+        // Non-blocking sockets always have a zero timeout.
+        Some(ecx.machine.monotonic_clock.now().into())
+    } else {
+        action_timeout.map(|duration| ecx.machine.monotonic_clock.now().add_lossy(duration).into())
     }
 }

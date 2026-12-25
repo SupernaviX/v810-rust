@@ -19,6 +19,7 @@ use crate::search_graph::RequiredDepth;
 use crate::solve::{
     AccessedOpaques, CanonicalInputData, Certainty, ExternalConstraintsData, QueryResult, inspect,
 };
+use crate::sty::predicates::{Clause, Predicate as InternedPredicate};
 use crate::visit::{Flags, TypeVisitable};
 use crate::{
     self as ty, AliasTermKind, BoundRegion, BoundVar, CanonicalParamEnvCache, Const, ConstKind,
@@ -58,12 +59,24 @@ pub trait Interner:
     + IrPrint<ty::ExistentialTraitRef<Self>>
     + IrPrint<ty::ExistentialProjection<Self>>
     + IrPrint<ty::ProjectionClause<Self>>
-    + IrPrint<ty::NormalizesTo<Self>>
+    + IrPrint<ty::SelectAssocCandidate<Self>>
     + IrPrint<ty::SubtypePredicate<Self>>
     + IrPrint<ty::CoercePredicate<Self>>
     + IrPrint<ty::FnSig<Self>>
     + IrPrint<ty::PatternKind<Self>>
 {
+    /// Encode a value using the encoder's shorthand cache.
+    #[cfg(feature = "nightly")]
+    fn encode_with_shorthand<E, T, M>(encoder: &mut E, value: &T, cache: M)
+    where
+        E: crate::TyEncoder<Interner = Self>,
+        T: crate::EncodableWithShorthand<E>,
+        T::Variant: std::marker::DiscriminantKind<Discriminant = isize>,
+        M: for<'b> Fn(&'b mut E) -> &'b mut rustc_data_structures::fx::FxHashMap<T, usize>,
+    {
+        crate::encode_with_shorthand(encoder, value, cache);
+    }
+
     fn next_trait_solver_globally(self) -> bool {
         true
     }
@@ -111,6 +124,7 @@ pub trait Interner:
     type InherentAssocConstId: SpecificDefId<Self> + Into<Self::InherentAssocTermId>;
     type InherentAssocTermId: SpecificDefId<Self>;
     type Span: Span<Self>;
+    type ObligationCause: crate::inherent::ObligationCause<Self>;
 
     type GenericArgs: GenericArgs<Self>;
     type GenericArgsSlice<'a>: Copy + Debug + Hash + Eq + SliceLike<Item = Self::GenericArg>
@@ -247,6 +261,7 @@ pub trait Interner:
 
     type InternedRegionKind: Interned<Self, Value = RegionKind<Self>>;
     type InternedConstKind: Interned<Self, Value = WithCachedTypeInfo<ConstKind<Self>>>;
+    type InternedPredicateKind: Interned<Self, Value = WithCachedTypeInfo<ty::Binder<Self, ty::PredicateKind<Self>>>>;
 
     type RegionAssumptions: Copy
         + Debug
@@ -257,9 +272,12 @@ pub trait Interner:
 
     // Predicates
     type ParamEnv: ParamEnv<Self>;
-    type Predicate: Predicate<Self>;
-    type Clause: Clause<Self>;
     type Clauses: Clauses<Self>;
+
+    fn intern_predicate(
+        self,
+        predicate: ty::Binder<Self, ty::PredicateKind<Self>>,
+    ) -> InternedPredicate<Self>;
 
     fn with_global_cache<R>(self, f: impl FnOnce(&mut search_graph::GlobalCache<Self>) -> R) -> R;
 
@@ -351,7 +369,14 @@ pub trait Interner:
     type Features: Features<Self>;
     fn features(self) -> Self::Features;
 
-    fn assumptions_on_binders(self) -> bool;
+    /// Whether any `-Zassumptions-on-binders` mode is enabled.
+    fn assumptions_on_binders_any(self) -> bool;
+
+    /// Whether the full `-Zassumptions-on-binders` mode is enabled.
+    fn assumptions_on_binders_full(self) -> bool;
+
+    /// Whether `-Zassumptions-on-binders=min_coroutines` is enabled.
+    fn assumptions_on_binders_min_coroutines(self) -> bool;
 
     fn renormalize_rigid_aliases(self) -> bool;
 
@@ -383,44 +408,44 @@ pub trait Interner:
     fn item_bounds(
         self,
         def_id: Self::DefId,
-    ) -> ty::EarlyBinder<Self, impl IntoIterator<Item = Self::Clause>>;
+    ) -> ty::EarlyBinder<Self, impl IntoIterator<Item = Clause<Self>>>;
 
     fn item_self_bounds(
         self,
         def_id: Self::DefId,
-    ) -> ty::EarlyBinder<Self, impl IntoIterator<Item = Self::Clause>>;
+    ) -> ty::EarlyBinder<Self, impl IntoIterator<Item = Clause<Self>>>;
 
     fn item_non_self_bounds(
         self,
         def_id: Self::DefId,
-    ) -> ty::EarlyBinder<Self, impl IntoIterator<Item = Self::Clause>>;
+    ) -> ty::EarlyBinder<Self, impl IntoIterator<Item = Clause<Self>>>;
 
     fn clauses_of(
         self,
         def_id: Self::DefId,
-    ) -> ty::EarlyBinder<Self, impl IntoIterator<Item = Self::Clause>>;
+    ) -> ty::EarlyBinder<Self, impl IntoIterator<Item = Clause<Self>>>;
 
     fn own_clauses_of(
         self,
         def_id: Self::DefId,
-    ) -> ty::EarlyBinder<Self, impl IntoIterator<Item = Self::Clause>>;
+    ) -> ty::EarlyBinder<Self, impl IntoIterator<Item = Clause<Self>>>;
 
     fn explicit_super_clauses_of(
         self,
         def_id: Self::TraitId,
-    ) -> ty::EarlyBinder<Self, impl IntoIterator<Item = (Self::Clause, Self::Span)>>;
+    ) -> ty::EarlyBinder<Self, impl IntoIterator<Item = (Clause<Self>, Self::Span)>>;
 
     fn explicit_implied_clauses_of(
         self,
         def_id: Self::DefId,
-    ) -> ty::EarlyBinder<Self, impl IntoIterator<Item = (Self::Clause, Self::Span)>>;
+    ) -> ty::EarlyBinder<Self, impl IntoIterator<Item = (Clause<Self>, Self::Span)>>;
 
     /// This is equivalent to computing the super-clauses of the trait for this impl
     /// and filtering them to the outlives clauses. This is purely for performance.
     fn impl_super_outlives(
         self,
         impl_def_id: Self::ImplId,
-    ) -> ty::EarlyBinder<Self, impl IntoIterator<Item = Self::Clause>>;
+    ) -> ty::EarlyBinder<Self, impl IntoIterator<Item = Clause<Self>>>;
 
     fn supertrait_def_ids(self, trait_def_id: Self::TraitId)
     -> impl Iterator<Item = Self::TraitId>;
@@ -483,11 +508,22 @@ pub trait Interner:
         def_id: Self::TraitId,
     ) -> impl IntoIterator<Item = Self::DefId>;
 
-    fn for_each_relevant_impl<R: VisitorResult>(
+    fn for_each_impl_reject_via_simplified_self_ty<R: VisitorResult>(
         self,
         trait_ref: TraitRef<Self>,
         f: impl FnMut(Self::ImplId) -> R,
     ) -> R;
+
+    fn for_each_impl_reject_via_simplified_and_ground_self_ty<R: VisitorResult>(
+        self,
+        trait_ref: TraitRef<Self>,
+        f: impl FnMut(Self::ImplId) -> R,
+    ) -> R {
+        // `for_each_impl_reject_via_simplified_and_ground_self_ty` is allowed to consider
+        // groundness when rejecting, but by default it doesn't.
+        self.for_each_impl_reject_via_simplified_self_ty(trait_ref, f)
+    }
+
     fn for_each_blanket_impl<R: VisitorResult>(
         self,
         trait_def_id: Self::TraitId,
@@ -609,6 +645,7 @@ declare_lift_into! {
     InherentAssocConstId,
     InherentAssocTyId,
     InternedConstKind,
+    InternedPredicateKind,
     InternedRegionKind,
     OpaqueTyId,
     ParamEnv,
@@ -687,15 +724,7 @@ impl<T, R> CollectAndApply<T, R> for T {
             return f(&[t0, t1, t2, t3, t4, t5]);
         };
 
-        let Some(t7) = iter.next() else {
-            return f(&[t0, t1, t2, t3, t4, t5, t6]);
-        };
-
-        let Some(t8) = iter.next() else {
-            return f(&[t0, t1, t2, t3, t4, t5, t6, t7]);
-        };
-
-        f(&[t0, t1, t2, t3, t4, t5, t6, t7, t8].into_iter().chain(iter).collect::<Vec<_>>())
+        f(&[t0, t1, t2, t3, t4, t5, t6].into_iter().chain(iter).collect::<Vec<_>>())
     }
 }
 
@@ -748,17 +777,7 @@ impl<T, R, E> CollectAndApply<T, R> for Result<T, E> {
         };
         let t6 = t6?;
 
-        let Some(t7) = iter.next() else {
-            return Ok(f(&[t0, t1, t2, t3, t4, t5, t6]));
-        };
-        let t7 = t7?;
-
-        let Some(t8) = iter.next() else {
-            return Ok(f(&[t0, t1, t2, t3, t4, t5, t6, t7]));
-        };
-        let t8 = t8?;
-
-        Ok(f(&[Ok(t0), Ok(t1), Ok(t2), Ok(t3), Ok(t4), Ok(t5), Ok(t6), Ok(t7), Ok(t8)]
+        Ok(f(&[Ok(t0), Ok(t1), Ok(t2), Ok(t3), Ok(t4), Ok(t5), Ok(t6)]
             .into_iter()
             .chain(iter)
             .collect::<Result<Vec<_>, _>>()?))
@@ -767,7 +786,7 @@ impl<T, R, E> CollectAndApply<T, R> for Result<T, E> {
 
 impl<I: Interner> search_graph::Cx for I {
     type Input = I::CanonicalInput;
-    type Result = (QueryResult<I>, AccessedOpaques<I>);
+    type Result = (QueryResult<I>, AccessedOpaques);
     type AmbiguityKind = Certainty;
 
     type DepNodeIndex = I::DepNodeIndex;

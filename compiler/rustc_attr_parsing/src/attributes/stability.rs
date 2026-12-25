@@ -2,10 +2,9 @@ use std::num::NonZero;
 
 use rustc_attr_ir::target::{AssocCtxt, MethodKind, Target};
 use rustc_attr_ir::{
-    DefaultBodyStability, PartialConstStability, Stability, StabilityLevel, StableSince,
-    UnstableReason, UnstableRemovedFeature, VERSION_PLACEHOLDER,
+    AttrErrorGuaranteed, DefaultBodyStability, PartialConstStability, Stability, StabilityLevel,
+    StableSince, UnstableReason, UnstableRemovedFeature, VERSION_PLACEHOLDER,
 };
-use rustc_errors::ErrorGuaranteed;
 use rustc_feature::{ACCEPTED_LANG_FEATURES, AttributeStability};
 
 use super::prelude::*;
@@ -144,7 +143,7 @@ impl AttributeParser for StabilityParser {
     ];
     const ALLOWED_TARGETS: AllowedTargets<'_> = ALLOWED_TARGETS;
 
-    fn finalize(mut self, cx: &FinalizeContext<'_, '_>) -> Option<AttributeKind> {
+    fn finalize(mut self, cx: &mut FinalizeContext<'_, '_>) -> Option<AttributeKind> {
         if let Some(atum) = self.allowed_through_unstable_modules {
             if let Some((
                 Stability {
@@ -198,7 +197,7 @@ impl AttributeParser for BodyStabilityParser {
     )];
     const ALLOWED_TARGETS: AllowedTargets<'_> = ALLOWED_TARGETS;
 
-    fn finalize(self, _cx: &FinalizeContext<'_, '_>) -> Option<AttributeKind> {
+    fn finalize(self, _cx: &mut FinalizeContext<'_, '_>) -> Option<AttributeKind> {
         let (stability, span) = self.stability?;
 
         Some(AttributeKind::RustcBodyStability { stability, span })
@@ -208,7 +207,6 @@ impl AttributeParser for BodyStabilityParser {
 pub(crate) struct RustcConstStableIndirectParser;
 impl NoArgsAttributeParser for RustcConstStableIndirectParser {
     const PATH: &[Symbol] = &[sym::rustc_const_stable_indirect];
-    const ON_DUPLICATE: OnDuplicate = OnDuplicate::Ignore;
     const ALLOWED_TARGETS: AllowedTargets<'_> = AllowedTargets::AllowList(&[
         Allow(Target::Fn),
         Allow(Target::Method(MethodKind::Inherent)),
@@ -288,7 +286,7 @@ impl AttributeParser for ConstStabilityParser {
         Allow(Target::Crate),
     ]);
 
-    fn finalize(mut self, cx: &FinalizeContext<'_, '_>) -> Option<AttributeKind> {
+    fn finalize(mut self, cx: &mut FinalizeContext<'_, '_>) -> Option<AttributeKind> {
         if self.promotable {
             if let Some((ref mut stab, _)) = self.stability {
                 stab.promotable = true;
@@ -384,7 +382,7 @@ pub(crate) fn parse_stability(
             let level = StabilityLevel::Stable { since, allowed_through_unstable_modules: None };
             Some((feature, level))
         }
-        Err(ErrorGuaranteed { .. }) => None,
+        Err(AttrErrorGuaranteed { .. }) => None,
     }
 }
 
@@ -400,6 +398,7 @@ pub(crate) fn parse_unstability(
     let mut issue_num = None;
     let mut implied_by = None;
     let mut old_name = None;
+    let mut internal = false;
 
     let list = cx.expect_list(args, cx.attr_span)?;
 
@@ -445,10 +444,25 @@ pub(crate) fn parse_unstability(
             Some(sym::old_name) => {
                 insert_value_into_option_or_error(cx, param, &mut old_name, word.unwrap())?
             }
+            Some(sym::internal) => {
+                if internal {
+                    cx.adcx().duplicate_key(param.span(), sym::internal);
+                    return None;
+                }
+                cx.expect_no_args(param.args())?;
+                internal = true;
+            }
             _ => {
                 cx.adcx().expected_specific_argument(
                     param.span(),
-                    &[sym::feature, sym::reason, sym::issue, sym::implied_by, sym::old_name],
+                    &[
+                        sym::feature,
+                        sym::reason,
+                        sym::issue,
+                        sym::implied_by,
+                        sym::old_name,
+                        sym::internal,
+                    ],
                 );
                 return None;
             }
@@ -461,7 +475,12 @@ pub(crate) fn parse_unstability(
         None => Err(cx.emit_err(diagnostics::MissingFeature { span: cx.attr_span })),
     };
 
-    let issue = issue.ok_or_else(|| cx.emit_err(diagnostics::MissingIssue { span: cx.attr_span }));
+    // If `internal` flag is set, then `issue` is optional. Otherwise, it is required.
+    let issue = if !internal && issue.is_none() {
+        Err(cx.emit_err(diagnostics::MissingIssue { span: cx.attr_span }))
+    } else {
+        Ok(())
+    };
 
     match (feature, issue) {
         (Ok(feature), Ok(_)) => {
@@ -480,10 +499,11 @@ pub(crate) fn parse_unstability(
                 issue: issue_num,
                 implied_by,
                 old_name,
+                internal,
             };
             Some((feature, level))
         }
-        (Err(ErrorGuaranteed { .. }), _) | (_, Err(ErrorGuaranteed { .. })) => None,
+        (Err(AttrErrorGuaranteed { .. }), _) | (_, Err(AttrErrorGuaranteed { .. })) => None,
     }
 }
 

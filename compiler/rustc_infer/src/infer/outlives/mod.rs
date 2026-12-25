@@ -4,7 +4,7 @@ use std::iter;
 
 use rustc_data_structures::undo_log::UndoLogs;
 use rustc_middle::traits::query::OutlivesBound;
-use rustc_middle::ty;
+use rustc_middle::ty::{self, TyCtxt};
 use rustc_type_ir::CallerBoundsIterator;
 use tracing::instrument;
 
@@ -12,8 +12,8 @@ use self::env::OutlivesEnvironment;
 use super::region_constraints::{RegionConstraintData, UndoLog};
 use super::{InferCtxt, RegionResolutionError};
 use crate::infer::free_regions::RegionRelations;
-use crate::infer::lexical_region_resolve;
-use crate::infer::region_constraints::ConstraintKind;
+use crate::infer::region_constraints::{Constraint, ConstraintKind};
+use crate::infer::{SubregionOrigin, lexical_region_resolve};
 
 pub mod env;
 pub mod obligations;
@@ -46,53 +46,101 @@ impl<'tcx> InferCtxt<'tcx> {
         &self,
         outlives_env: &OutlivesEnvironment<'tcx>,
     ) -> Vec<RegionResolutionError<'tcx>> {
-        self.process_registered_region_obligations(outlives_env);
+        self.process_registered_type_outlives_constraints(outlives_env);
 
         let mut storage = {
             let mut inner = self.inner.borrow_mut();
             let inner = &mut *inner;
             assert!(
-                self.tainted_by_errors().is_some() || inner.region_obligations.is_empty(),
-                "region_obligations not empty: {:#?}",
-                inner.region_obligations,
+                self.tainted_by_errors().is_some() || inner.type_outlives_constraints.is_empty(),
+                "type_outlives_constraints not empty: {:#?}",
+                inner.type_outlives_constraints,
             );
             assert!(!UndoLogs::<UndoLog<'_>>::in_snapshot(&inner.undo_log));
             inner.region_constraint_storage.take().expect("regions already resolved")
         };
 
-        // FIXME(-Zassumptions-in-binders): Handle solver_data
-        storage.legacy_data.constraints = storage
-            .legacy_data
-            .constraints
-            .iter()
-            .flat_map(|(constraint, origin)| {
-                constraint.iter_outlives().zip(iter::repeat_with(|| origin.clone()))
-            })
-            .collect();
-
-        // Filter out any region-region outlives assumptions that are implied by
-        // coroutine well-formedness.
-        if self.tcx.sess.opts.unstable_opts.higher_ranked_assumptions {
-            storage.legacy_data.constraints.retain(|(c, _)| match c.kind {
-                ConstraintKind::RegSubReg => !outlives_env
-                    .higher_ranked_assumptions()
-                    .contains(&ty::OutlivesClause(c.sup.into(), c.sub)),
-
-                ConstraintKind::VarSubVar
-                | ConstraintKind::RegSubVar
-                | ConstraintKind::VarSubReg => true,
-
-                ConstraintKind::VarEqVar | ConstraintKind::VarEqReg | ConstraintKind::RegEqReg => {
-                    unreachable!();
-                }
-            });
-        }
-
         let region_rels = &RegionRelations::new(self.tcx, outlives_env.free_region_map());
 
-        let (lexical_region_resolutions, errors) =
-            lexical_region_resolve::resolve(region_rels, storage.var_infos, storage.legacy_data);
+        // FIXME(-Zassumptions-on-binders): We probably should rewrite regionck to not use
+        // `Constraint(Kind)` after yeeting the legacy constraints. That's a little bit involved.
+        let legacy_data = if self.tcx.assumptions_on_binders_any() {
+            let c = storage.solver_data.get_constraint();
+            use rustc_type_ir::region_constraint::LeafRegionConstraint::*;
+            let convert_leaf = |(c, span)| {
+                match c {
+                    RegionOutlives(r1, r2) => {
+                        // Opposite order in regions' sub relation.
+                        let kind = match (r2.is_var(), r1.is_var()) {
+                            (true, true) => ConstraintKind::VarSubVar,
+                            (true, false) => ConstraintKind::VarSubReg,
+                            (false, true) => ConstraintKind::RegSubVar,
+                            (false, false) => ConstraintKind::RegSubReg,
+                        };
+                        let constraint = Constraint {
+                            kind,
+                            sub: r2,
+                            sup: r1,
+                            visible_for_leak_check: ty::VisibleForLeakCheck::Unreachable,
+                        };
+                        let origin = SubregionOrigin::SolverRegionConstraint(span);
+                        Some((constraint, origin))
+                    }
+                    // Emit an error if the region constraint is ambiguous at this stage.
+                    Ambiguity => {
+                        self.dcx()
+                            .span_err(
+                                span,
+                                "unable to satisfy constraints involving placeholders due to unknown implied bounds",
+                            );
+                        None
+                    }
+                    AliasOutlives(_, _)
+                    | AliasTyOutlivesViaEnv(_)
+                    | PlaceholderTyOutlives(_, _) => unreachable!(),
+                }
+            };
 
+            // FIXME(-Zassumptions-on-binders): actually implement OR as an  OR
+            let leafs = c.and_constraint.into_iter().chain(
+                c.or_constraint.into_iter().flat_map(|and_constraint| and_constraint.into_iter()),
+            );
+            let constraints = leafs.flat_map(convert_leaf).collect();
+            RegionConstraintData { constraints, verifys: storage.solver_data.verifys }
+        } else {
+            storage.legacy_data.constraints = storage
+                .legacy_data
+                .constraints
+                .iter()
+                .flat_map(|(constraint, origin)| {
+                    constraint.iter_outlives().zip(iter::repeat_with(|| origin.clone()))
+                })
+                .collect();
+
+            // Filter out any region-region outlives assumptions that are implied by
+            // coroutine well-formedness.
+            if self.tcx.sess.opts.unstable_opts.higher_ranked_assumptions {
+                storage.legacy_data.constraints.retain(|(c, _)| match c.kind {
+                    ConstraintKind::RegSubReg => !outlives_env
+                        .higher_ranked_assumptions()
+                        .contains(&ty::OutlivesClause(c.sup.into(), c.sub)),
+
+                    ConstraintKind::VarSubVar
+                    | ConstraintKind::RegSubVar
+                    | ConstraintKind::VarSubReg => true,
+
+                    ConstraintKind::VarEqVar
+                    | ConstraintKind::VarEqReg
+                    | ConstraintKind::RegEqReg => {
+                        unreachable!();
+                    }
+                });
+            }
+            std::mem::take(&mut storage.legacy_data)
+        };
+
+        let (lexical_region_resolutions, errors) =
+            lexical_region_resolve::resolve(region_rels, storage.var_infos, legacy_data);
         let old_value = self.lexical_region_resolutions.replace(Some(lexical_region_resolutions));
         assert!(old_value.is_none());
 
@@ -111,9 +159,9 @@ impl<'tcx> InferCtxt<'tcx> {
     /// understands. See the NLL module for mode details.
     pub fn take_and_reset_region_constraints(&self) -> RegionConstraintData<'tcx> {
         assert!(
-            self.inner.borrow().region_obligations.is_empty(),
-            "region_obligations not empty: {:#?}",
-            self.inner.borrow().region_obligations
+            self.inner.borrow().type_outlives_constraints.is_empty(),
+            "type_outlives_constraints not empty: {:#?}",
+            self.inner.borrow().type_outlives_constraints
         );
         assert!(
             self.inner.borrow().region_assumptions.is_empty(),
@@ -122,6 +170,18 @@ impl<'tcx> InferCtxt<'tcx> {
         );
 
         self.inner.borrow_mut().unwrap_region_constraints().take_and_reset_data()
+    }
+
+    pub fn take_solver_region_constraints(
+        &self,
+    ) -> Option<Box<rustc_type_ir::region_constraint::RegionConstraint<TyCtxt<'tcx>>>> {
+        assert!(!self.in_snapshot(), "cannot take solver region constraints in a snapshot");
+        if !self.tcx.assumptions_on_binders_any() {
+            return None;
+        }
+        let constraint =
+            self.inner.borrow_mut().unwrap_region_constraints().take_and_reset_solver_data();
+        if constraint.is_true() { None } else { Some(Box::new(constraint.without_spans())) }
     }
 
     /// Gives temporary access to the region constraint data.

@@ -42,9 +42,9 @@ use rustc_codegen_ssa::traits::CodegenBackend;
 use rustc_codegen_ssa::{CompiledModules, CrateInfo, TargetConfig, back};
 use rustc_data_structures::unord::UnordSet;
 use rustc_log::tracing::info;
-use rustc_middle::dep_graph::WorkProductMap;
-use rustc_session::config::{NATIVE_CPU, OutputFilenames};
-use rustc_session::{CodegenBackendInit, EarlySession, IncrCompSession, Session};
+use rustc_middle::dep_graph::IncrCompSession;
+use rustc_session::config::NATIVE_CPU;
+use rustc_session::{CodegenBackendInit, EarlySession, Session};
 use rustc_span::{Symbol, sym};
 use rustc_target::spec::{Arch, CfgAbi, Env, Os};
 
@@ -89,7 +89,9 @@ mod prelude {
         StackSlotData, StackSlotKind, TrapCode, Type, Value, types,
     };
     pub(crate) use cranelift_module::{self, DataDescription, FuncId, Linkage, Module};
-    pub(crate) use rustc_abi::{BackendRepr, FIRST_VARIANT, FieldIdx, Scalar, Size, VariantIdx};
+    pub(crate) use rustc_abi::{
+        BackendRepr, FIRST_VARIANT, FieldIdx, Scalar, Signedness, Size, VariantIdx,
+    };
     pub(crate) use rustc_data_structures::fx::FxHashMap;
     pub(crate) use rustc_hir::def_id::{DefId, LOCAL_CRATE};
     pub(crate) use rustc_index::Idx;
@@ -128,7 +130,7 @@ impl CodegenBackend for CraneliftCodegenBackend {
         "cranelift"
     }
 
-    fn init(&mut self, sess: &EarlySession) -> CodegenBackendInit {
+    fn init(&mut self, sess: &EarlySession) -> (CodegenBackendInit, TargetConfig) {
         use rustc_session::config::{InstrumentCoverage, LtoCli};
 
         match (sess.target.requires_lto, sess.early_lto()) {
@@ -153,15 +155,14 @@ impl CodegenBackend for CraneliftCodegenBackend {
             sess.dcx().fatal("JIT mode doesn't work with `cargo check`");
         }
 
-        CodegenBackendInit {
-            global_backend_features: vec![],
-            replaced_intrinsics: vec![],
-            fallback_intrinsics: vec![sym::type_id_eq],
+        let init = CodegenBackendInit {
+            backend_target_features: vec![],
+            // FIXME workaround for rust-lang/rustc_codegen_cranelift#1717
+            replaced_rustc_intrinsics: vec![sym::fma],
+            fallback_rustc_intrinsics: vec![sym::type_id_eq],
             thin_lto_supported: false,
-        }
-    }
+        };
 
-    fn target_config(&self, sess: &EarlySession) -> TargetConfig {
         // FIXME return the actually used target features. this is necessary for #[cfg(target_feature)]
         let target_features = match sess.target.arch {
             Arch::X86_64 if sess.target.os != Os::None => {
@@ -172,7 +173,9 @@ impl CodegenBackend for CraneliftCodegenBackend {
                 Os::None => vec![],
                 // On macOS the aes, sha2 and sha3 features are enabled by default and ring
                 // fails to compile on macOS when they are not present.
-                Os::MacOs => vec![sym::neon, sym::aes, sym::sha2, sym::sha3],
+                Os::MacOs => {
+                    vec![sym::neon, Symbol::intern("fp-armv8"), sym::aes, sym::sha2, sym::sha3]
+                }
                 // AArch64 mandates Neon support
                 _ => vec![sym::neon],
             },
@@ -191,8 +194,8 @@ impl CodegenBackend for CraneliftCodegenBackend {
         // filled in by compiler-builtins. The only libc that provides these currently is glibc.
         let has_reliable_f128_math = has_reliable_f16_f128 && sess.target.env == Env::Gnu;
 
-        TargetConfig {
-            internal_target_features: UnordSet::from_iter(target_features),
+        let config = TargetConfig {
+            rust_target_features: UnordSet::from_iter(target_features),
             // `rustc_codegen_cranelift` polyfills functionality not yet
             // available in Cranelift.
             has_reliable_f16: has_reliable_f16_f128,
@@ -200,7 +203,9 @@ impl CodegenBackend for CraneliftCodegenBackend {
             has_reliable_f16b: false,
             has_reliable_f128: has_reliable_f16_f128,
             has_reliable_f128_math,
-        }
+        };
+
+        (init, config)
     }
 
     fn print_version(&self) {
@@ -239,14 +244,25 @@ impl CodegenBackend for CraneliftCodegenBackend {
         &self,
         ongoing_codegen: Box<dyn Any>,
         sess: &Session,
-        incr_comp_session: Option<&IncrCompSession>,
-        _outputs: &OutputFilenames,
-        crate_info: &CrateInfo,
-    ) -> (CompiledModules, WorkProductMap) {
+        incr_comp_session: Option<&mut IncrCompSession>,
+    ) -> Box<dyn Any> {
         ongoing_codegen
             .downcast::<rustc_codegen_ssa::back::write::OngoingCodegen<driver::aot::AotDriver>>()
             .unwrap()
-            .join(sess, incr_comp_session, crate_info)
+            .join(sess, incr_comp_session)
+    }
+
+    fn perform_lto(
+        &self,
+        pending_lto: Box<dyn Any>,
+        sess: &Session,
+        incr_comp_session: Option<&mut IncrCompSession>,
+        crate_info: &CrateInfo,
+    ) -> CompiledModules {
+        pending_lto
+            .downcast::<rustc_codegen_ssa::back::write::PendingLto<driver::aot::AotDriver>>()
+            .unwrap()
+            .perform_lto(sess, incr_comp_session, crate_info)
     }
 }
 
@@ -270,12 +286,17 @@ fn target_tuple(sess: &Session) -> target_lexicon::Triple {
 }
 
 fn build_isa(sess: &Session, jit: bool) -> Arc<dyn TargetIsa + 'static> {
-    use target_lexicon::BinaryFormat;
+    use target_lexicon::{Architecture, BinaryFormat};
 
     let target_tuple = crate::target_tuple(sess);
 
     let mut flags_builder = settings::builder();
-    flags_builder.set("is_pic", if jit { "false" } else { "true" }).unwrap();
+    flags_builder
+        .set(
+            "is_pic",
+            if jit && target_tuple.architecture != Architecture::X86_64 { "false" } else { "true" },
+        )
+        .unwrap();
     let enable_verifier = if enable_verifier(sess) { "true" } else { "false" };
     flags_builder.set("enable_verifier", enable_verifier).unwrap();
     flags_builder.set("regalloc_checker", enable_verifier).unwrap();
@@ -322,14 +343,13 @@ fn build_isa(sess: &Session, jit: bool) -> Arc<dyn TargetIsa + 'static> {
         flags_builder.enable("enable_multi_ret_implicit_sret").unwrap();
     }
 
-    if let target_lexicon::Architecture::S390x = target_tuple.architecture {
+    if let Architecture::S390x = target_tuple.architecture {
         // FIXME remove dependency on this from the Rust ABI. cc bytecodealliance/wasmtime#9510
         flags_builder.enable("enable_multi_ret_implicit_sret").unwrap();
     }
 
-    if let target_lexicon::Architecture::Aarch64(_)
-    | target_lexicon::Architecture::Riscv64(_)
-    | target_lexicon::Architecture::X86_64 = target_tuple.architecture
+    if let Architecture::Aarch64(_) | Architecture::Riscv64(_) | Architecture::X86_64 =
+        target_tuple.architecture
     {
         // Windows depends on stack probes to grow the committed part of the stack.
         // On other platforms it helps prevents stack smashing.
@@ -343,7 +363,7 @@ fn build_isa(sess: &Session, jit: bool) -> Arc<dyn TargetIsa + 'static> {
 
     let flags = settings::Flags::new(flags_builder);
 
-    let isa_builder = match sess.opts.cg.target_cpu.as_deref() {
+    let mut isa_builder = match sess.opts.cg.target_cpu.as_deref() {
         Some(NATIVE_CPU) => cranelift_native::builder_with_options(true).unwrap(),
         Some(value) => {
             let mut builder =
@@ -361,7 +381,7 @@ fn build_isa(sess: &Session, jit: bool) -> Arc<dyn TargetIsa + 'static> {
                 cranelift_codegen::isa::lookup(target_tuple.clone()).unwrap_or_else(|err| {
                     sess.dcx().fatal(format!("can't compile for {}: {}", target_tuple, err));
                 });
-            if target_tuple.architecture == target_lexicon::Architecture::X86_64 {
+            if target_tuple.architecture == Architecture::X86_64 {
                 // Only set the target cpu on x86_64 as Cranelift is missing
                 // the target cpu list for most other targets.
                 builder.enable(sess.target.cpu.as_ref()).unwrap();
@@ -369,6 +389,12 @@ fn build_isa(sess: &Session, jit: bool) -> Arc<dyn TargetIsa + 'static> {
             builder
         }
     };
+
+    if let Architecture::X86_64 = target_tuple.architecture {
+        if sess.target.features.split(',').any(|feat| feat == "+cmpxchg16b") {
+            isa_builder.enable("has_cmpxchg16b").unwrap();
+        }
+    }
 
     match isa_builder.finish(flags) {
         Ok(target_isa) => target_isa,

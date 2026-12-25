@@ -67,6 +67,10 @@ pub(crate) struct ImpossibleClauses;
 
 pub(crate) fn has_impossible_clauses<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId) -> bool {
     let clauses = tcx.clauses_of(def_id).instantiate_identity(tcx);
+    if clauses.is_empty() {
+        return false;
+    }
+
     tracing::trace!(?clauses);
 
     // Some `Sized` clauses that mention local generics are still impossible
@@ -108,7 +112,7 @@ impl<'tcx> MirPass<'tcx> for ImpossibleClauses {
             let bbs = body.basic_blocks.as_mut();
             bbs.raw.truncate(1);
             bbs[START_BLOCK].statements.clear();
-            bbs[START_BLOCK].terminator_mut().kind = TerminatorKind::Unreachable;
+            bbs[START_BLOCK].terminator.kind = TerminatorKind::Unreachable;
             body.var_debug_info.clear();
             body.local_decls.raw.truncate(body.arg_count + 1);
         }

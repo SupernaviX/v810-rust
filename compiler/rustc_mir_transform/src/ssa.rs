@@ -161,11 +161,13 @@ impl SsaLocals {
     ///   _d => _a // transitively through _c
     ///
     /// Exception: we do not see through the return place, as it cannot be instantiated.
+    #[inline]
     pub(super) fn copy_classes(&self) -> &IndexSlice<Local, Local> {
         &self.copy_classes
     }
 
     /// Set of SSA locals that are immutably borrowed.
+    #[inline]
     pub(super) fn borrowed_locals(&self) -> &DenseBitSet<Local> {
         &self.borrowed_locals
     }
@@ -260,7 +262,7 @@ impl<'tcx> Visitor<'tcx> for SsaVisitor<'_, 'tcx> {
             PlaceContext::MutatingUse(MutatingUseContext::Call) => {
                 let call = loc.block;
                 let TerminatorKind::Call { target, .. } =
-                    self.body.basic_blocks[call].terminator().kind
+                    self.body.basic_blocks[call].terminator.kind
                 else {
                     bug!()
                 };

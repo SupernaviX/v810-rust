@@ -347,17 +347,6 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         interp_ok(Scalar::from_u32(ecx.get_pid()))
     }
 
-    /// The `gettid`-like function for Unix platforms that take no parameters and return a 32-bit
-    /// integer. It is not always named "gettid".
-    fn unix_gettid(&mut self, link_name: &str) -> InterpResult<'tcx, Scalar> {
-        let ecx = self.eval_context_ref();
-        ecx.assert_target_os_is_unix(link_name);
-
-        // For most platforms the return type is an `i32`, but some are unsigned. The TID
-        // will always be positive so we don't need to differentiate.
-        interp_ok(Scalar::from_u32(ecx.get_tid(ecx.active_thread())))
-    }
-
     /// `fields_size`, if present, says how large each field of the struct is.
     fn uname(
         &mut self,
@@ -367,17 +356,14 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         let ecx = self.eval_context_mut();
         ecx.assert_target_os_is_unix("uname");
 
-        let uname_ptr = ecx.read_pointer(uname)?;
+        let uname = ecx.deref_pointer(uname)?;
         let fields_size = match fields_size {
             None => None,
             Some(size) => Some(ecx.read_scalar(size)?.to_i32()?),
         };
 
-        if ecx.ptr_is_null(uname_ptr)? {
-            return ecx.set_errno_and_return_neg1_i32(LibcError("EFAULT"));
-        }
+        // Null ptr output segfaults on FreeBSD so we have no separate check here, making it UB.
 
-        let uname = ecx.deref_pointer(uname)?;
         let arch = ecx.machine.tcx.sess.target.arch.desc_symbol();
         // Values required by POSIX.
         let mut values = vec![
@@ -423,7 +409,7 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
             return interp_ok(ecx.eval_libc("EINVAL"));
         }
 
-        let thread = ecx.read_scalar(thread_op)?.to_int(ecx.libc_ty_layout("pthread_t").size)?;
+        let thread = ecx.read_int::<i128>(thread_op)?;
         let thread = if thread == 0 {
             // Null thread ID indicates that we are querying the active thread.
             ecx.machine.threads.active_thread()

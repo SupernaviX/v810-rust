@@ -13,7 +13,7 @@ use rustc_target::callconv::{CastTarget, FnAbi};
 use crate::abi::{FnAbiLlvmExt, LlvmType};
 use crate::common;
 use crate::context::{CodegenCx, GenericCx, SCx};
-use crate::llvm::{self, FALSE, TRUE, Type, TypeKind, Value};
+use crate::llvm::{self, FALSE, FunctionSignature, TRUE, Type, TypeKind, Value};
 use crate::type_of::LayoutLlvmExt;
 
 impl<'ll> fmt::Debug for Type<'ll> {
@@ -29,7 +29,13 @@ impl<'ll> fmt::Debug for Type<'ll> {
 
 impl<'ll> CodegenCx<'ll, '_> {}
 impl<'ll, CX: Borrow<SCx<'ll>>> GenericCx<'ll, CX> {
-    pub(crate) fn type_named_struct(&self, name: &str) -> Type<'ll> {
+    pub(crate) fn type_named_struct(&self, name: &str, els: &[Type<'ll>]) -> Type<'ll> {
+        let res = self.type_named_struct_deferred(name);
+        self.set_struct_body(res, els);
+        res
+    }
+
+    pub(crate) fn type_named_struct_deferred(&self, name: &str) -> Type<'ll> {
         let name = SmallCStr::new(name);
         unsafe { llvm::LLVMStructCreateNamed(self.llcx(), name.as_ptr()) }
     }
@@ -59,16 +65,16 @@ impl<'ll, CX: Borrow<SCx<'ll>>> GenericCx<'ll, CX> {
         unsafe { llvm::LLVMScalableVectorType(ty, count as c_uint) }
     }
 
-    pub(crate) fn add_func(&self, name: &str, ty: Type<'ll>) -> Value<'ll> {
+    pub(crate) fn add_func(&self, name: &str, ty: FunctionSignature<'ll>) -> Value<'ll> {
         let name = SmallCStr::new(name);
         unsafe { llvm::LLVMAddFunction(self.llmod(), name.as_ptr(), ty) }
     }
 
-    pub(crate) fn get_return_type(&self, ty: Type<'ll>) -> Type<'ll> {
+    pub(crate) fn get_return_type(&self, ty: FunctionSignature<'ll>) -> Type<'ll> {
         unsafe { llvm::LLVMGetReturnType(ty) }
     }
 
-    pub(crate) fn func_params_types(&self, ty: Type<'ll>) -> Vec<Type<'ll>> {
+    pub(crate) fn func_params_types(&self, ty: FunctionSignature<'ll>) -> Vec<Type<'ll>> {
         unsafe {
             let n_args = llvm::LLVMCountParamTypes(ty) as usize;
             let mut args = Vec::with_capacity(n_args);
@@ -78,7 +84,7 @@ impl<'ll, CX: Borrow<SCx<'ll>>> GenericCx<'ll, CX> {
         }
     }
 
-    pub(crate) fn func_is_variadic(&self, ty: Type<'ll>) -> bool {
+    pub(crate) fn func_is_variadic(&self, ty: FunctionSignature<'ll>) -> bool {
         unsafe { llvm::LLVMIsFunctionVarArg(ty).is_true() }
     }
 
@@ -144,11 +150,11 @@ impl<'ll, CX: Borrow<SCx<'ll>>> GenericCx<'ll, CX> {
         (**self).borrow().llmod
     }
 
-    pub(crate) fn isize_ty(&self) -> Type<'ll> {
-        (**self).borrow().isize_ty
-    }
-
-    pub(crate) fn type_variadic_func(&self, args: &[Type<'ll>], ret: Type<'ll>) -> Type<'ll> {
+    pub(crate) fn type_variadic_func(
+        &self,
+        args: &[Type<'ll>],
+        ret: Type<'ll>,
+    ) -> FunctionSignature<'ll> {
         unsafe { llvm::LLVMFunctionType(ret, args.as_ptr(), args.len() as c_uint, TRUE) }
     }
 
@@ -168,12 +174,12 @@ impl<'ll, CX: Borrow<SCx<'ll>>> GenericCx<'ll, CX> {
         }
     }
 
-    pub(crate) fn type_bf16(&self) -> Type<'ll> {
-        unsafe { llvm::LLVMBFloatTypeInContext(self.llcx()) }
-    }
-
     pub(crate) fn type_array(&self, ty: Type<'ll>, len: u64) -> Type<'ll> {
         unsafe { llvm::LLVMArrayType2(ty, len) }
+    }
+
+    pub(crate) fn type_byte_array(&self, len: Size) -> Type<'ll> {
+        self.type_array(self.type_i8(), len.bytes())
     }
 
     /// Prefer more specific methods (e.g. `int_width`, `float_type`, `vector_element_type`) when
@@ -205,7 +211,7 @@ impl<'ll, CX: Borrow<SCx<'ll>>> BaseTypeCodegenMethods for GenericCx<'ll, CX> {
     }
 
     fn type_isize(&self) -> Type<'ll> {
-        self.isize_ty()
+        (**self).borrow().isize_ty
     }
 
     fn type_f16(&self) -> Type<'ll> {
@@ -236,7 +242,7 @@ impl<'ll, CX: Borrow<SCx<'ll>>> BaseTypeCodegenMethods for GenericCx<'ll, CX> {
         unsafe { llvm::LLVMX86FP80TypeInContext(self.llcx()) }
     }
 
-    fn type_func(&self, args: &[Type<'ll>], ret: Type<'ll>) -> Type<'ll> {
+    fn type_func(&self, args: &[Type<'ll>], ret: Type<'ll>) -> FunctionSignature<'ll> {
         unsafe { llvm::LLVMFunctionType(ret, args.as_ptr(), args.len() as c_uint, FALSE) }
     }
 
@@ -311,7 +317,7 @@ impl<'ll, 'tcx> LayoutTypeCodegenMethods<'tcx> for CodegenCx<'ll, 'tcx> {
     fn cast_backend_type(&self, ty: &CastTarget) -> Type<'ll> {
         ty.llvm_type(self)
     }
-    fn fn_decl_backend_type(&self, fn_abi: &FnAbi<'tcx, Ty<'tcx>>) -> Type<'ll> {
+    fn fn_decl_backend_type(&self, fn_abi: &FnAbi<'tcx, Ty<'tcx>>) -> FunctionSignature<'ll> {
         fn_abi.llvm_type(self)
     }
     fn fn_ptr_backend_type(&self, fn_abi: &FnAbi<'tcx, Ty<'tcx>>) -> Type<'ll> {

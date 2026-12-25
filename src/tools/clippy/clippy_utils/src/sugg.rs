@@ -4,7 +4,7 @@
 use crate::source::{snippet, snippet_opt, snippet_with_applicability, snippet_with_context};
 use crate::ty::expr_sig;
 use crate::{get_parent_expr_for_hir, higher};
-use rustc_ast::util::parser::AssocOp;
+use rustc_ast::parser::AssocOp;
 use rustc_ast::{UnOp, ast};
 use rustc_data_structures::fx::FxHashSet;
 use rustc_errors::Applicability;
@@ -171,6 +171,7 @@ impl<'a> Sugg<'a> {
             | ExprKind::Tup(..)
             | ExprKind::Use(..)
             | ExprKind::Err(_)
+            | ExprKind::RawHandle(..)
             | ExprKind::UnsafeBinderCast(..)
             | ExprKind::Match(_, _,
                 MatchSource::AwaitDesugar | MatchSource::TryDesugar(_) | MatchSource::FormatArgs
@@ -190,6 +191,9 @@ impl<'a> Sugg<'a> {
             ExprKind::Cast(lhs, ty) |
             //FIXME(chenyukang), remove this after type ascription is removed from AST
             ExprKind::Type(lhs, ty) => Sugg::BinOp(AssocOp::Cast, get_snippet(lhs.span), get_snippet(ty.span)),
+
+            // FIXME(scrabsha):
+            ExprKind::ViewProjection { .. } => unimplemented!(),
         }
     }
 
@@ -248,8 +252,10 @@ impl<'a> Sugg<'a> {
             | ast::ExprKind::Array(..)
             | ast::ExprKind::While(..)
             | ast::ExprKind::Await(..)
-            | ast::ExprKind::GcaMacro(..)
+            | ast::ExprKind::Gca(..)
+            | ast::ExprKind::Rescope(..)
             | ast::ExprKind::Err(_)
+            | ast::ExprKind::RawHandle(..)
             | ast::ExprKind::Dummy
             | ast::ExprKind::UnsafeBinderCast(..) => Sugg::NonParen(snippet(expr.span)),
             ast::ExprKind::Range(ref lhs, ref rhs, limits) => Sugg::BinOp(
@@ -279,6 +285,9 @@ impl<'a> Sugg<'a> {
                 snippet(lhs.span),
                 snippet(ty.span),
             ),
+
+            // FIXME(scrabsha):
+            ast::ExprKind::ViewProjection(.. ) => unimplemented!(),
         }
     }
 
@@ -667,7 +676,7 @@ enum Associativity {
 #[must_use]
 fn associativity(op: AssocOp) -> Associativity {
     use ast::BinOpKind::{Add, And, BitAnd, BitOr, BitXor, Div, Eq, Ge, Gt, Le, Lt, Mul, Ne, Or, Rem, Shl, Shr, Sub};
-    use rustc_ast::util::parser::AssocOp::{Assign, AssignOp, Binary, Cast, Range};
+    use rustc_ast::parser::AssocOp::{Assign, AssignOp, Binary, Cast, Range};
 
     match op {
         Assign | AssignOp(_) => Associativity::Right,
@@ -1100,7 +1109,7 @@ mod test {
     use super::Sugg;
 
     use rustc_ast as ast;
-    use rustc_ast::util::parser::AssocOp;
+    use rustc_ast::parser::AssocOp;
     use std::borrow::Cow;
 
     const SUGGESTION: Sugg<'static> = Sugg::NonParen(Cow::Borrowed("function_call()"));

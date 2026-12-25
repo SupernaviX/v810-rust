@@ -141,6 +141,10 @@ impl<T> Erasable for Result<&'_ T, ErrorGuaranteed> {
     type Storage = [u8; size_of::<Result<&'_ (), ErrorGuaranteed>>()];
 }
 
+impl<T> Erasable for Result<&'_ [T], ErrorGuaranteed> {
+    type Storage = [u8; size_of::<Result<&'_ [()], ErrorGuaranteed>>()];
+}
+
 impl<T> Erasable for Option<&'_ T> {
     type Storage = [u8; size_of::<Option<&'_ ()>>()];
 }
@@ -224,6 +228,7 @@ impl_erasable_for_types_with_no_type_params! {
     Ty<'_>,
     bool,
     rustc_crate_store::CrateDepKind,
+    rustc_crate_store::CrateSourceFlags,
     rustc_data_structures::svh::Svh,
     rustc_hir::Constness,
     rustc_hir::Defaultness,

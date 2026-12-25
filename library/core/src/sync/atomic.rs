@@ -49,9 +49,13 @@
 //! *happens-before* the other, according to the happens-before order of the memory model.
 //!
 //! The other possible cause of undefined behavior in the memory model are mixed-size accesses: Rust
-//! inherits the C++ limitation that non-synchronized conflicting atomic accesses may not partially
-//! overlap. In other words, every pair of non-synchronized atomic accesses must be either disjoint,
-//! access the exact same memory (including using the same access size), or both be reads.
+//! inherits the C++ limitation that non-synchronized atomic accesses may not partially overlap,
+//! with an exception that allows mixed-size accesses as long as all accesses are reads. In other
+//! words, every pair of non-synchronized atomic accesses must be either disjoint, access the exact
+//! same memory (including using the same access size), or both be reads. Any synchronization that
+//! would be incurred by this access itself is *not* considered to determine whether the two
+//! accesses are synchronized: a reads-from edge between differently-sized accesses can never add
+//! new synchronization, it can only be justified by synchronization that has already occurred.
 //!
 //! Each atomic access takes an [`Ordering`] which defines how the operation interacts with the
 //! happens-before order. These orderings behave the same as the corresponding [C++20 atomic
@@ -254,22 +258,26 @@ use crate::{fmt, intrinsics};
     reason = "implementation detail which may disappear or be replaced at any time",
     issue = "none"
 )]
-#[expect(missing_debug_implementations)]
 mod private {
     #[cfg(target_has_atomic_load_store = "8")]
     #[repr(C, align(1))]
+    #[expect(missing_debug_implementations)]
     pub struct Align1<T>(T);
     #[cfg(target_has_atomic_load_store = "16")]
     #[repr(C, align(2))]
+    #[expect(missing_debug_implementations)]
     pub struct Align2<T>(T);
     #[cfg(target_has_atomic_load_store = "32")]
     #[repr(C, align(4))]
+    #[expect(missing_debug_implementations)]
     pub struct Align4<T>(T);
     #[cfg(target_has_atomic_load_store = "64")]
     #[repr(C, align(8))]
+    #[expect(missing_debug_implementations)]
     pub struct Align8<T>(T);
     #[cfg(any(target_has_atomic_load_store = "128", doc))]
     #[repr(C, align(16))]
+    #[expect(missing_debug_implementations)]
     pub struct Align16<T>(T);
 }
 
@@ -381,6 +389,10 @@ impl_atomic_primitive!([T] *mut T as Align8<*mut T>, size("ptr"));
 #[unstable(feature = "generic_atomic", issue = "130539")]
 #[repr(C)]
 #[rustc_diagnostic_item = "Atomic"]
+#[allow(
+    missing_debug_implementations,
+    reason = "for targets without atomics, this triggers due to no concrete debug impls"
+)]
 pub struct Atomic<T: AtomicPrimitive> {
     v: UnsafeCell<T::Storage>,
 }
@@ -2790,7 +2802,7 @@ macro_rules! if_8_bit {
     ($_:ident, $( yes = [$($yes:tt)*], )? $( no = [$($no:tt)*], )? ) => { concat!("", $($($no)*)?) };
 }
 
-#[cfg(target_has_atomic_load_store)]
+#[cfg(any(target_has_atomic_load_store, doc))]
 macro_rules! atomic_int {
     ($cfg_base:meta,
      $cfg_cas:meta,
@@ -4380,7 +4392,7 @@ const unsafe fn atomic_sub<T: Copy, U: Copy>(dst: *mut T, val: U, order: Orderin
 
 /// Publicly exposed for stdarch; nobody else should use this.
 #[inline]
-#[cfg(target_has_atomic)]
+#[cfg(any(target_has_atomic, doc))]
 #[cfg_attr(miri, track_caller)] // even without panics, this helps for Miri backtraces
 #[unstable(feature = "core_intrinsics", issue = "none")]
 #[doc(hidden)]

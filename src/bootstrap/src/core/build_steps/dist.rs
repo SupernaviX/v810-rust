@@ -776,9 +776,7 @@ impl Step for DebuggerScripts {
         cp_debugger_script("gdb_load_rust_pretty_printers.py");
         cp_debugger_script("gdb_lookup.py");
         cp_debugger_script("gdb_providers.py");
-        if builder.sess.unstable_features() {
-            cp_debugger_script("gdb_trim_paths.py");
-        }
+        cp_debugger_script("gdb_trim_paths.py");
 
         // lldb debugger scripts
         builder.install(
@@ -789,9 +787,7 @@ impl Step for DebuggerScripts {
 
         cp_debugger_script("lldb_lookup.py");
         cp_debugger_script("lldb_providers.py");
-        if builder.sess.unstable_features() {
-            cp_debugger_script("lldb_trim_paths.py");
-        }
+        cp_debugger_script("lldb_trim_paths.py");
     }
 }
 
@@ -857,7 +853,8 @@ fn copy_target_libs(
                 &self_contained_dst.join(path.file_name().unwrap()),
                 FileType::NativeLibrary,
             );
-        } else if dependency_type == DependencyType::Target || builder.config.is_host_target(target)
+        } else if matches!(dependency_type, DependencyType::Target { .. })
+            || builder.config.is_host_target(target)
         {
             builder.copy_link(&path, &dst.join(path.file_name().unwrap()), FileType::NativeLibrary);
         }

@@ -1,10 +1,10 @@
 use arrayvec::ArrayVec;
 use rustc_abi::{
-    Align, BackendRepr, FieldsShape, Float, HasDataLayout, Integer, Numeric, Primitive, Reg,
-    RegKind, Size, TyAbiInterface, TyAndLayout, Variants,
+    Align, BackendRepr, CanonAbi, FieldsShape, Float, HasDataLayout, Integer, Numeric, Primitive,
+    Reg, RegKind, Size, TyAbiInterface, TyAndLayout, Variants,
 };
 
-use crate::callconv::{ArgAbi, ArgAttribute, CastTarget, FnAbi, Uniform};
+use crate::callconv::{ArgAbi, ArgAttribute, CastTarget, ComputeCallConv, Uniform};
 use crate::spec::{HasTargetSpec, Os};
 
 // NOTE: GCC and Clang/LLVM have disagreements that the ABI doesn't resolve, we match the
@@ -29,6 +29,7 @@ fn classify<'a, Ty, C>(
     arg_layout: &TyAndLayout<'a, Ty>,
     offset: Size,
     double_words: &mut [DoubleWord; 4],
+    is_vararg: bool,
 ) where
     Ty: TyAbiInterface<'a, C> + Copy,
     C: HasDataLayout,
@@ -39,7 +40,7 @@ fn classify<'a, Ty, C>(
     match arg_layout.backend_repr {
         BackendRepr::Scalar(scalar) => match scalar.primitive() {
             Primitive::Float(float) => {
-                if offset.is_aligned(Ord::min(float.align(cx), Align::EIGHT)) {
+                if !is_vararg && offset.is_aligned(Ord::min(float.align(cx), Align::EIGHT)) {
                     let index = offset.bytes_usize() / 8;
                     match float {
                         Float::F128 => {
@@ -63,10 +64,12 @@ fn classify<'a, Ty, C>(
                         Float::PpcF128 => unreachable!("`ppcf128` unsupported on sparc64"),
                     }
                 } else {
-                    /* pass unaligned floats in integer registers */
+                    /* pass unaligned floats and c-variadic arguments in integer registers */
                 }
             }
-            Primitive::Int(_, _) | Primitive::Pointer(_) => { /* pass in integer registers */ }
+            Primitive::Bool | Primitive::Int(_, _) | Primitive::Pointer(_) => {
+                /* pass in integer registers */
+            }
         },
         BackendRepr::SimdVector { .. } => {}
         BackendRepr::SimdScalableVector { .. } => {}
@@ -78,7 +81,7 @@ fn classify<'a, Ty, C>(
                 if !arg_layout.is_zst() {
                     if arg_layout.is_transparent() {
                         let non_1zst_elem = arg_layout.non_1zst_field(cx).expect("not exactly one non-1-ZST field in non-ZST repr(transparent) union").1;
-                        classify(cx, &non_1zst_elem, offset, double_words);
+                        classify(cx, &non_1zst_elem, offset, double_words, is_vararg);
                     }
                 }
             }
@@ -95,6 +98,7 @@ fn classify<'a, Ty, C>(
                             &arg_layout.field(cx, i),
                             offset + arg_layout.fields.offset(i),
                             double_words,
+                            is_vararg,
                         );
                     }
                 }
@@ -108,6 +112,7 @@ fn classify_arg<'a, Ty, C>(
     arg: &mut ArgAbi<'a, Ty>,
     in_registers_max: Size,
     total_double_word_count: &mut usize,
+    is_vararg: bool,
 ) where
     Ty: TyAbiInterface<'a, C> + Copy,
     C: HasDataLayout,
@@ -155,7 +160,7 @@ fn classify_arg<'a, Ty, C>(
     const ARGUMENT_REGISTERS: usize = 8;
 
     let mut double_words = [DoubleWord::Words([Word::Integer; 2]); ARGUMENT_REGISTERS / 2];
-    classify(cx, &arg.layout, Size::ZERO, &mut double_words);
+    classify(cx, &arg.layout, Size::ZERO, &mut double_words, is_vararg);
 
     let mut regs = ArrayVec::new();
     let mut attrs = ArgAttribute::empty();
@@ -202,32 +207,44 @@ fn classify_arg<'a, Ty, C>(
     arg.cast_to_and_pad_i32(cast_target.with_attrs(attrs.into()), u8::from(pad));
 }
 
-pub(crate) fn compute_abi_info<'a, Ty, C>(cx: &C, fn_abi: &mut FnAbi<'a, Ty>)
+pub(crate) struct Sparc64CallConv {
+    passes_zsts: bool,
+    double_word_count: usize,
+}
+
+impl<'a, Ty, C> ComputeCallConv<'a, Ty, C> for Sparc64CallConv
 where
     Ty: TyAbiInterface<'a, C> + Copy,
     C: HasDataLayout + HasTargetSpec,
 {
-    if !fn_abi.ret.is_ignore() && fn_abi.ret.layout.is_sized() {
-        // A return value of 32 bytes or smaller is passed via registers.
-        classify_arg(cx, &mut fn_abi.ret, Size::from_bytes(32), &mut 0);
+    fn new(cx: &C, _conv: CanonAbi, _c_variadic: bool) -> Self {
+        // sparc64-unknown-linux-{gnu,musl,uclibc} doesn't ignore ZSTs.
+        let passes_zsts = matches!(cx.target_spec().os, Os::Linux);
+
+        Self { passes_zsts, double_word_count: 0 }
     }
 
-    // sparc64-unknown-linux-{gnu,musl,uclibc} doesn't ignore ZSTs.
-    let passes_zsts = matches!(cx.target_spec().os, Os::Linux);
+    fn passes_zsts(&self) -> bool {
+        self.passes_zsts
+    }
 
-    let mut double_word_count = 0;
-    for arg in fn_abi.args.iter_mut() {
+    fn compute_ret_abi(&mut self, cx: &C, ret: &mut ArgAbi<'a, Ty>) {
+        if !ret.is_ignore() && ret.layout.is_sized() {
+            // A return value of 32 bytes or smaller is passed via registers.
+            classify_arg(cx, ret, Size::from_bytes(32), &mut 0, false);
+        }
+    }
+
+    fn compute_arg_abi(&mut self, cx: &C, arg: &mut ArgAbi<'a, Ty>, is_vararg: bool) {
         if !arg.layout.is_sized() {
-            continue;
+            return;
         }
         if arg.is_ignore() {
-            if passes_zsts && arg.layout.is_repr_c() {
-                arg.make_indirect_from_ignore();
-                double_word_count += 1;
-            }
-            continue;
+            arg.make_indirect_from_ignore();
+            self.double_word_count += 1;
+            return;
         }
         // An argument of 16 bytes or smaller is passed via registers.
-        classify_arg(cx, arg, Size::from_bytes(16), &mut double_word_count);
+        classify_arg(cx, arg, Size::from_bytes(16), &mut self.double_word_count, is_vararg);
     }
 }

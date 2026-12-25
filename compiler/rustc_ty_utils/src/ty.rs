@@ -60,7 +60,7 @@ fn sizedness_constraint_for_ty<'tcx>(
         ty::Foreign(..) => Some(ty),
 
         // Recursive cases
-        ty::Pat(ty, _) => sizedness_constraint_for_ty(tcx, sizedness, *ty),
+        ty::Pat(ty, _) => sizedness_constraint_for_ty(tcx, sizedness, ty),
 
         ty::Tuple(tys) => {
             tys.last().and_then(|&ty| sizedness_constraint_for_ty(tcx, sizedness, ty))
@@ -199,14 +199,12 @@ fn param_env(tcx: TyCtxt<'_>, def_id: DefId) -> ty::ParamEnv<'_> {
 
     let local_did = def_id.as_local().unwrap_or(CRATE_DEF_ID);
 
-    let unnormalized_env = ty::ParamEnv::new(tcx, clauses);
-
     let cause = traits::ObligationCause::misc(tcx.def_span(def_id), local_did);
-    traits::normalize_param_env_or_error(tcx, unnormalized_env, cause)
+    traits::normalize_param_env_or_error(tcx, clauses, cause)
 }
 
 /// Walk through a function type, gathering all RPITITs and installing a
-/// `NormalizesTo(Projection(RPITIT) -> Opaque(RPITIT))` predicate into the
+/// `SelectAssocCandidate(Projection(RPITIT) -> Opaque(RPITIT))` predicate into the
 /// predicates list. This allows us to observe that an RPITIT projects to
 /// its corresponding opaque within the body of a default-body trait method.
 struct ImplTraitInTraitFinder<'a, 'tcx> {
@@ -226,7 +224,7 @@ impl<'tcx> TypeVisitor<TyCtxt<'tcx>> for ImplTraitInTraitFinder<'_, 'tcx> {
     }
 
     fn visit_ty(&mut self, ty: Ty<'tcx>) {
-        if let ty::Alias(_, unshifted_alias_ty) = *ty.kind()
+        if let ty::Alias(_, unshifted_alias_ty) = ty.kind()
             && let Some(unshifted_alias_ty) = unshifted_alias_ty.try_to_projection()
             && let Some(
                 ty::ImplTraitInTraitData::Trait { fn_def_id, .. }

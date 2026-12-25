@@ -285,7 +285,7 @@ impl<'tcx> NonCopyConst<'tcx> {
                 if ty.is_freeze(tcx, typing_env) {
                     return IsFreeze::Yes;
                 }
-                let is_freeze = match *ty.kind() {
+                let is_freeze = match ty.kind() {
                     ty::Adt(adt, _) if adt.is_unsafe_cell() => {
                         *e = IsFreeze::No;
                         return IsFreeze::No;
@@ -321,7 +321,7 @@ impl<'tcx> NonCopyConst<'tcx> {
                         IsFreeze::from_fields(tys.iter().map(|ty| self.is_ty_freeze(tcx, typing_env, ty)))
                     },
                     // Treat type parameters as though they were `Freeze`.
-                    ty::Param(_) | ty::Alias(_, ..) => return IsFreeze::Yes,
+                    ty::Param(_) | ty::Alias(..) => return IsFreeze::Yes,
                     // TODO: check other types.
                     _ => {
                         *e = IsFreeze::No;

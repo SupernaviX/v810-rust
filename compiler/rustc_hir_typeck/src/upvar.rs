@@ -250,7 +250,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
     ) {
         // Extract the type of the closure.
         let ty = self.node_ty(closure_hir_id);
-        let (closure_def_id, args, infer_kind) = match *ty.kind() {
+        let (closure_def_id, args, infer_kind) = match ty.kind() {
             ty::Closure(def_id, args) => {
                 (def_id, UpvarArgs::Closure(args), self.closure_kind(ty).is_none())
             }
@@ -575,7 +575,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                 // for the inner coroutine may actually be more restrictive.
                 if infer_kind {
                     let ty::Coroutine(_, coroutine_args) =
-                        *self.typeck_results.borrow().expr_ty(body.value).kind()
+                        self.typeck_results.borrow().expr_ty(body.value).kind()
                     else {
                         bug!();
                     };
@@ -1235,7 +1235,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                         let line2 = lines.find(|line| !line.is_empty()).unwrap_or_default();
                         let indent =
                             line2.split_once(|c: char| !c.is_whitespace()).unwrap_or_default().0;
-                        lint.span_suggestion(
+                        lint.span_suggestion_verbose(
                             closure_body_span
                                 .with_lo(closure_body_span.lo() + BytePos::from_usize(line1.len()))
                                 .shrink_to_lo(),
@@ -1248,7 +1248,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                         // braces, but with more than just the opening
                         // brace on the first line. We put the `let`
                         // directly after the `{`.
-                        lint.span_suggestion(
+                        lint.span_suggestion_verbose(
                             closure_body_span
                                 .with_lo(closure_body_span.lo() + BytePos(1))
                                 .shrink_to_lo(),
@@ -1272,7 +1272,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                         );
                     }
                 } else {
-                    lint.span_suggestion(
+                    lint.span_suggestion_verbose(
                         closure_span,
                         diagnostic_msg,
                         migration_string,
@@ -1824,7 +1824,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                             })
                             .collect();
 
-                        let after_field_ty = field.ty(self.tcx, *args).skip_norm_wip();
+                        let after_field_ty = field.ty(self.tcx, args).skip_norm_wip();
                         self.has_significant_drop_outside_of_captures(
                             closure_def_id,
                             closure_span,
@@ -2119,6 +2119,7 @@ fn should_reborrow_from_env_of_parent_coroutine_closure<'tcx>(
 
 /// Truncate the capture so that the place being borrowed is in accordance with RFC 1240,
 /// which states that it's unsafe to take a reference into a struct marked `repr(packed)`.
+#[must_use]
 fn restrict_repr_packed_field_ref_capture<'tcx>(
     mut place: Place<'tcx>,
     mut curr_borrow_kind: ty::UpvarCapture,
@@ -2314,6 +2315,7 @@ impl<'a, 'tcx> euv::Delegate<'tcx> for InferBorrowKind<'a, 'tcx> {
 
 /// Rust doesn't permit moving fields out of a type that implements drop
 #[instrument(skip(fcx), ret, level = "debug")]
+#[must_use]
 fn restrict_precision_for_drop_types<'a, 'tcx>(
     fcx: &'a FnCtxt<'a, 'tcx>,
     mut place: Place<'tcx>,
@@ -2340,28 +2342,18 @@ fn restrict_precision_for_drop_types<'a, 'tcx>(
 /// - No projections are applied to raw pointers, since these require unsafe blocks. We capture
 ///   them completely.
 /// - No projections are applied on top of Union ADTs, since these require unsafe blocks.
+#[must_use]
 fn restrict_precision_for_unsafe(
     mut place: Place<'_>,
     mut curr_mode: ty::UpvarCapture,
 ) -> (Place<'_>, ty::UpvarCapture) {
-    if place.base_ty.is_raw_ptr() {
-        truncate_place_to_len_and_update_capture_kind(&mut place, &mut curr_mode, 0);
-    }
+    for i in 0..place.projections.len() {
+        let ty_before_projection = place.ty_before_projection(i);
 
-    if place.base_ty.is_union() {
-        truncate_place_to_len_and_update_capture_kind(&mut place, &mut curr_mode, 0);
-    }
-
-    for (i, proj) in place.projections.iter().enumerate() {
-        if proj.ty.is_raw_ptr() {
-            // Don't apply any projections on top of a raw ptr.
-            truncate_place_to_len_and_update_capture_kind(&mut place, &mut curr_mode, i + 1);
-            break;
-        }
-
-        if proj.ty.is_union() {
-            // Don't capture precise fields of a union.
-            truncate_place_to_len_and_update_capture_kind(&mut place, &mut curr_mode, i + 1);
+        // Don't apply deref projections on top of a raw ptr,
+        // and don't capture precise fields of a union.
+        if ty_before_projection.is_raw_ptr() || ty_before_projection.is_union() {
+            truncate_place_to_len_and_update_capture_kind(&mut place, &mut curr_mode, i);
             break;
         }
     }
@@ -2375,6 +2367,7 @@ fn restrict_precision_for_unsafe(
 ///
 /// Returns the truncated place and updated capture mode.
 #[instrument(ret, level = "debug")]
+#[must_use]
 fn restrict_capture_precision(
     place: Place<'_>,
     curr_mode: ty::UpvarCapture,
@@ -2386,18 +2379,14 @@ fn restrict_capture_precision(
         return (place, curr_mode);
     }
 
-    for (i, proj) in place.projections.iter().enumerate() {
-        match proj.kind {
-            ProjectionKind::Index | ProjectionKind::Subslice => {
-                // Arrays are completely captured, so we drop Index and Subslice projections
-                truncate_place_to_len_and_update_capture_kind(&mut place, &mut curr_mode, i);
-                return (place, curr_mode);
-            }
-            ProjectionKind::Deref => {}
-            ProjectionKind::OpaqueCast => {}
-            ProjectionKind::Field(..) => {}
-            ProjectionKind::UnwrapUnsafeBinder => {}
-        }
+    // Arrays are completely captured, so we drop Index and Subslice projections
+    let first_index_or_subslice = place
+        .projections
+        .iter()
+        .position(|p| matches!(p.kind, ProjectionKind::Index | ProjectionKind::Subslice));
+
+    if let Some(i) = first_index_or_subslice {
+        truncate_place_to_len_and_update_capture_kind(&mut place, &mut curr_mode, i)
     }
 
     (place, curr_mode)
@@ -2405,6 +2394,7 @@ fn restrict_capture_precision(
 
 /// Truncate deref of any reference.
 #[instrument(ret, level = "debug")]
+#[must_use]
 fn adjust_for_move_closure(
     mut place: Place<'_>,
     mut kind: ty::UpvarCapture,
@@ -2420,6 +2410,7 @@ fn adjust_for_move_closure(
 
 /// Truncate deref of any reference.
 #[instrument(ret, level = "debug")]
+#[must_use]
 fn adjust_for_use_closure(
     mut place: Place<'_>,
     mut kind: ty::UpvarCapture,
@@ -2436,6 +2427,7 @@ fn adjust_for_use_closure(
 /// Adjust closure capture just that if taking ownership of data, only move data
 /// from enclosing stack frame.
 #[instrument(ret, level = "debug")]
+#[must_use]
 fn adjust_for_non_move_closure(
     mut place: Place<'_>,
     mut kind: ty::UpvarCapture,
@@ -2642,19 +2634,16 @@ fn truncate_place_to_len_and_update_capture_kind<'tcx>(
     // Note that if the place contained Deref of a raw pointer it would've not been MutBorrow, so
     // we don't need to worry about that case here.
     match curr_mode {
-        ty::UpvarCapture::ByRef(ty::BorrowKind::Mutable) => {
-            for i in len..place.projections.len() {
-                if place.projections[i].kind == ProjectionKind::Deref
+        ty::UpvarCapture::ByRef(ty::BorrowKind::Mutable)
+            if (len..place.projections.len()).any(|i| {
+                place.projections[i].kind == ProjectionKind::Deref
                     && is_mut_ref(place.ty_before_projection(i))
-                {
-                    *curr_mode = ty::UpvarCapture::ByRef(ty::BorrowKind::UniqueImmutable);
-                    break;
-                }
-            }
+            }) =>
+        {
+            *curr_mode = ty::UpvarCapture::ByRef(ty::BorrowKind::UniqueImmutable);
         }
 
-        ty::UpvarCapture::ByRef(..) => {}
-        ty::UpvarCapture::ByValue | ty::UpvarCapture::ByUse => {}
+        ty::UpvarCapture::ByRef(_) | ty::UpvarCapture::ByValue | ty::UpvarCapture::ByUse => {}
     }
 
     place.projections.truncate(len);
@@ -2727,6 +2716,7 @@ fn determine_place_ancestry_relation<'tcx>(
 /// }
 /// ```
 #[instrument(ret, level = "debug")]
+#[must_use]
 fn truncate_capture_for_optimization(
     mut place: Place<'_>,
     mut curr_mode: ty::UpvarCapture,

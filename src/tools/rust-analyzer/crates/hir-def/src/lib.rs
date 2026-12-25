@@ -9,11 +9,9 @@
 
 #![cfg_attr(feature = "in-rust-tree", feature(rustc_private))]
 
-#[cfg(feature = "in-rust-tree")]
-extern crate rustc_parse_format;
-
-#[cfg(not(feature = "in-rust-tree"))]
-extern crate ra_ap_rustc_parse_format as rustc_parse_format;
+stdx::rustc_crates! {
+    extern crate rustc_parse_format or ra_ap_rustc_parse_format;
+}
 
 pub extern crate ra_ap_rustc_abi as layout;
 pub extern crate ra_ap_rustc_abi as rustc_abi;
@@ -1555,16 +1553,26 @@ impl Complete {
     }
 }
 
-// return: macro call id and include file id
+/// Returns the `include!` calls and their resolved files, grouped by the invoking module.
 #[salsa::tracked(returns(ref))]
 pub fn include_macro_invoc(
     db: &dyn SourceDatabase,
     krate: Crate,
-) -> Box<[(MacroCallId, EditionedFileId)]> {
+) -> FxIndexMap<ModuleId, Box<[(MacroCallId, EditionedFileId)]>> {
     crate_def_map(db, krate)
         .modules
-        .values()
-        .flat_map(|m| m.scope.iter_macro_invoc())
-        .filter_map(|(_, &invoc)| invoc.loc(db).include_file_id(db, invoc).map(|x| (invoc, x)))
+        .iter()
+        .map(|(id, data)| {
+            (
+                *id,
+                data.scope
+                    .iter_macro_invoc()
+                    .filter_map(|(_, &invoc)| {
+                        invoc.loc(db).include_file_id(db, invoc).map(|x| (invoc, x))
+                    })
+                    .collect::<Box<[_]>>(),
+            )
+        })
+        .filter(|(_, invocs)| !invocs.is_empty())
         .collect()
 }

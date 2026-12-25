@@ -29,7 +29,8 @@ pub(crate) fn synthesize_blanket_impls(
         {
             continue;
         }
-        // NOTE: doesn't use `for_each_relevant_impl` to avoid looking at anything besides blanket impls
+        // NOTE: doesn't use `for_each_impl_reject_via_simplified_self_ty` to avoid looking at
+        // anything besides blanket impls.
         let trait_impls = tcx.trait_impls_of(trait_def_id);
         'blanket_impls: for &impl_def_id in trait_impls.blanket_impls() {
             trace!("considering impl `{impl_def_id:?}` for trait `{trait_def_id:?}`");
@@ -48,7 +49,9 @@ pub(crate) fn synthesize_blanket_impls(
 
             // Require the type the impl is implemented on to match
             // our type, and ignore the impl if there was a mismatch.
-            let Ok(eq_result) = infcx.at(&traits::ObligationCause::dummy(), param_env).eq(
+            let Ok(eq_result) = infcx.eq_raw(
+                &traits::ObligationCause::dummy(),
+                param_env,
                 DefineOpaqueTypes::Yes,
                 impl_trait_ref.self_ty(),
                 impl_ty,

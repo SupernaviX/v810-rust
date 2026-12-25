@@ -8,7 +8,6 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use rustc_index::bit_set::GrowableBitSet;
 use rustc_span::{Ident, Span, Symbol, sym};
-use smallvec::{SmallVec, smallvec};
 use thin_vec::{ThinVec, thin_vec};
 
 use crate::ast::{
@@ -16,14 +15,14 @@ use crate::ast::{
     Expr, ExprKind, LitKind, MetaItem, MetaItemInner, MetaItemKind, MetaItemLit, NormalAttr, Path,
     PathSegment, Safety, SyntheticAttr,
 };
+use crate::comments;
+use crate::literal::escape_string_symbol;
 use crate::token::{
     self, CommentKind, Delimiter, DocFragmentKind, InvisibleOrigin, MetaVarKind, Token,
 };
 use crate::tokenstream::{
     DelimSpacing, DelimSpan, LazyTokenStream, Spacing, TokenStream, TokenStreamIter, TokenTree,
 };
-use crate::util::comments;
-use crate::util::literal::escape_string_symbol;
 
 pub struct MarkedAttrs(GrowableBitSet<AttrId>);
 
@@ -135,15 +134,6 @@ impl Attribute {
         }
     }
 
-    pub fn meta_kind(&self) -> Option<MetaItemKind> {
-        match &self.kind {
-            AttrKind::Normal(normal) => normal.item.meta_kind(),
-            AttrKind::Synthetic(..) => unreachable!(),
-            AttrKind::DocComment(..) => None,
-            AttrKind::Generated(..) => None,
-        }
-    }
-
     pub fn append_token_trees_to(&self, res: &mut Vec<TokenTree>) {
         match &self.kind {
             AttrKind::Normal(normal) => normal
@@ -202,15 +192,6 @@ impl Attribute {
             AttrKind::Synthetic(..) | AttrKind::DocComment(..) | AttrKind::Generated(..) => None,
         }
     }
-
-    pub fn path_span(&self) -> Option<Span> {
-        match &self.kind {
-            AttrKind::Normal(attr) => Some(attr.item.path.span),
-            AttrKind::Synthetic(..) => unreachable!(),
-            AttrKind::DocComment(_, _) => None,
-            AttrKind::Generated(generated) => generated.path_span(),
-        }
-    }
 }
 
 impl AttrItem {
@@ -221,7 +202,7 @@ impl AttrItem {
     pub fn meta_item_list(&self) -> Option<ThinVec<MetaItemInner>> {
         match &self.args {
             AttrArgs::Delimited(args) if args.delim == Delimiter::Parenthesis => {
-                MetaItemKind::list_from_tokens(args.tokens.clone())
+                MetaItemKind::list_from_tokens(&args.tokens)
             }
             AttrArgs::Delimited(_) | AttrArgs::Eq { .. } | AttrArgs::Empty => None,
         }
@@ -281,6 +262,11 @@ impl AttrItem {
 
     pub fn meta_kind(&self) -> Option<MetaItemKind> {
         MetaItemKind::from_attr_args(&self.args)
+    }
+
+    /// Returns whether the attribute is a path, without any arguments.
+    pub fn is_word(&self) -> bool {
+        matches!(self.args, AttrArgs::Empty)
     }
 }
 
@@ -420,7 +406,7 @@ impl MetaItem {
 
 impl MetaItemKind {
     // public because it can be called in the hir
-    pub fn list_from_tokens(tokens: TokenStream) -> Option<ThinVec<MetaItemInner>> {
+    pub fn list_from_tokens(tokens: &TokenStream) -> Option<ThinVec<MetaItemInner>> {
         let mut iter = tokens.iter();
         let mut result = ThinVec::new();
         while iter.peek().is_some() {
@@ -449,7 +435,6 @@ impl MetaItemKind {
     fn from_tokens(iter: &mut TokenStreamIter<'_>) -> Option<MetaItemKind> {
         match iter.peek() {
             Some(TokenTree::Delimited(.., Delimiter::Parenthesis, inner_tokens)) => {
-                let inner_tokens = inner_tokens.clone();
                 iter.next();
                 MetaItemKind::list_from_tokens(inner_tokens).map(MetaItemKind::List)
             }
@@ -466,7 +451,7 @@ impl MetaItemKind {
         match args {
             AttrArgs::Empty => Some(MetaItemKind::Word),
             AttrArgs::Delimited(DelimArgs { dspan: _, delim: Delimiter::Parenthesis, tokens }) => {
-                MetaItemKind::list_from_tokens(tokens.clone()).map(MetaItemKind::List)
+                MetaItemKind::list_from_tokens(tokens).map(MetaItemKind::List)
             }
             AttrArgs::Delimited(..) => None,
             AttrArgs::Eq { expr, .. } => match expr.kind {
@@ -738,10 +723,7 @@ pub fn mk_attr_name_value_str(
         TokenStream::new(vec![
             TokenTree::Token(Token::from_ast_ident(Ident::new(name, span)), Spacing::Alone),
             TokenTree::Token(Token::new(token::Eq, span), Spacing::Alone),
-            TokenTree::Token(
-                Token::new(token::TokenKind::lit(lit.kind, lit.symbol, lit.suffix), span),
-                Spacing::Alone,
-            ),
+            TokenTree::Token(Token::new(token::Literal(lit), span), Spacing::Alone),
         ]),
         span,
     ));
@@ -777,7 +759,7 @@ pub fn list_contains_name(items: &[MetaItemInner], name: Symbol) -> bool {
 
 impl MetaItemLit {
     pub fn value_as_str(&self) -> Option<Symbol> {
-        LitKind::from_token_lit(self.as_token_lit()).ok().and_then(|lit| lit.str())
+        self.kind.str()
     }
 }
 
@@ -866,10 +848,9 @@ impl Attribute {
 
     /// For a single-segment attribute, returns its name; otherwise, returns `None`.
     pub fn name(&self) -> Option<Symbol> {
-        use SyntheticAttr::*;
         match &self.kind {
             AttrKind::Normal(normal) => normal.item.name(),
-            AttrKind::Synthetic(CfgTrace(_) | CfgAttrTrace(_)) => None,
+            AttrKind::Synthetic(_) => None,
             AttrKind::DocComment(..) => None,
             AttrKind::Generated(generated) => match generated.path() {
                 [name] => Some(*name),
@@ -890,29 +871,6 @@ impl Attribute {
     #[inline]
     pub fn has_any_name(&self, names: &[Symbol]) -> bool {
         names.iter().any(|&name| self.has_name(name))
-    }
-
-    /// Returns whether the attribute is a path, without any arguments.
-    pub fn is_word(&self) -> bool {
-        match &self.kind {
-            AttrKind::Normal(normal) => matches!(normal.item.args, AttrArgs::Empty),
-            AttrKind::Synthetic(..) => unreachable!(),
-            AttrKind::DocComment(..) => false,
-            AttrKind::Generated(generated) => generated.is_word(),
-        }
-    }
-
-    pub fn path(&self) -> SmallVec<[Symbol; 1]> {
-        use SyntheticAttr::*;
-        match &self.kind {
-            AttrKind::Normal(normal) => {
-                normal.item.path.segments.iter().map(|i| i.ident.name).collect()
-            }
-            AttrKind::Synthetic(CfgTrace(_)) => smallvec![sym::cfg],
-            AttrKind::Synthetic(CfgAttrTrace(_)) => smallvec![sym::cfg_attr],
-            AttrKind::DocComment(_, _) => smallvec![sym::doc],
-            AttrKind::Generated(generated) => generated.path().iter().copied().collect(),
-        }
     }
 
     /// Returns the documentation if this is a doc comment or a sugared doc comment.

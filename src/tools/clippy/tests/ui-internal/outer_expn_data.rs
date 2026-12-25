@@ -7,13 +7,14 @@ extern crate rustc_hir;
 #[macro_use]
 extern crate rustc_lint;
 extern crate rustc_middle;
+extern crate rustc_span;
 use rustc_hir::Expr;
 use rustc_lint::{LateContext, LateLintPass};
 
 declare_lint! {
     pub TEST_LINT,
     Warn,
-    ""
+    "",
 }
 
 declare_lint_pass!(Pass => [TEST_LINT]);

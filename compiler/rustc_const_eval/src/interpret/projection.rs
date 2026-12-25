@@ -11,8 +11,8 @@ use std::marker::PhantomData;
 use std::ops::Range;
 
 use rustc_abi::{self as abi, FieldIdx, Size, VariantIdx};
-use rustc_middle::ty::Ty;
 use rustc_middle::ty::layout::TyAndLayout;
+use rustc_middle::ty::{List, Ty};
 use rustc_middle::{mir, ty};
 use rustc_span::{Symbol, bug, span_bug};
 use tracing::{debug, instrument};
@@ -209,6 +209,26 @@ where
         fields.try_map(|field| self.project_field(base, field))
     }
 
+    /// Turns a base of type T into a view type of T over a set of fields.
+    pub fn project_viewed_fields<P: Projectable<'tcx, M::Provenance>>(
+        &self,
+        base: &P,
+        fields: &'tcx List<FieldIdx>,
+    ) -> InterpResult<'tcx, P> {
+        let (def, args) = match base.layout().ty.kind() {
+            ty::Adt(def, args)
+            // We already checked that `fields` is a subset of viewed fields
+            // during the HIR typechecking of `view_projection!()`.
+            | ty::View(def, args, _) => (def, args),
+
+            // This has been checked during lowering.
+            _ => unreachable!(),
+        };
+        let layout = self.layout_of(Ty::new_view(self.tcx.tcx, def, args, fields))?;
+
+        base.transmute(layout, self)
+    }
+
     /// Downcasting to an enum variant.
     pub fn project_downcast<P: Projectable<'tcx, M::Provenance>>(
         &self,
@@ -381,7 +401,7 @@ where
             // It is not nice to match on the type, but that seems to be the only way to
             // implement this.
             ty::Array(inner, _) => {
-                (MemPlaceMeta::None, Ty::new_array(self.tcx.tcx, *inner, inner_len))
+                (MemPlaceMeta::None, Ty::new_array(self.tcx.tcx, inner, inner_len))
             }
             ty::Slice(..) => {
                 let len = Scalar::from_target_usize(inner_len, self);
@@ -428,6 +448,12 @@ where
                 self.project_constant_index(base, offset, min_length, from_end)?
             }
             Subslice { from, to, from_end } => self.project_subslice(base, from, to, from_end)?,
+            Wrap(kind) => {
+                base.transmute(self.layout_of(kind.wrap_type(*self.tcx, base.layout().ty))?, self)?
+            }
+
+            // FIXME(scrabsha):
+            View(fields) => self.project_viewed_fields(base, fields)?,
         })
     }
 

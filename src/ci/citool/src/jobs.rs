@@ -29,8 +29,6 @@ pub struct Job {
     pub free_disk: Option<bool>,
     /// Documentation link to a resource that could help people debug this CI job.
     pub doc_url: Option<String>,
-    /// Whether the job is executed on AWS CodeBuild.
-    pub codebuild: Option<bool>,
     /// Which Python version (if any) is required. On Windows, this is typically required to run
     /// LLDB.
     #[serde(default)]
@@ -170,7 +168,6 @@ fn validate_job_database(db: &JobDatabase) -> anyhow::Result<()> {
             only_on_channel,
             free_disk,
             doc_url,
-            codebuild,
             required_python_version,
 
             // Carve-out configs allowed to be different.
@@ -183,7 +180,6 @@ fn validate_job_database(db: &JobDatabase) -> anyhow::Result<()> {
             && *only_on_channel == auto_job.only_on_channel
             && *free_disk == auto_job.free_disk
             && *doc_url == auto_job.doc_url
-            && *codebuild == auto_job.codebuild
             && *required_python_version == auto_job.required_python_version
         {
             Ok(())
@@ -249,14 +245,12 @@ struct GithubActionsJob {
     #[serde(skip_serializing_if = "Option::is_none")]
     doc_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    codebuild: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     required_python_version: Option<String>,
 }
 
 /// Replace GitHub context variables with environment variables in job configs.
-/// Used for codebuild jobs like
-/// `codebuild-ubuntu-22-8c-$github.run_id-$github.run_attempt`
+///
+/// This is used for self-hosted runner jobs to loosely tie an instance to a particular GHA job.
 fn substitute_github_vars(jobs: Vec<Job>) -> anyhow::Result<Vec<Job>> {
     let run_id = load_env_var("GITHUB_RUN_ID")?;
     let run_attempt = load_env_var("GITHUB_RUN_ATTEMPT")?;
@@ -294,6 +288,9 @@ pub enum RunType {
         job_patterns: Option<Vec<String>>,
         /// Should the limit on the number of try jobs be ignored?
         nolimit: bool,
+        /// Should the whole workflow fail immediately when the first job fails?
+        /// Defaults to true.
+        fail_fast: bool,
     },
     /// Merge attempt workflow
     AutoJob,
@@ -312,7 +309,7 @@ fn calculate_jobs(
 ) -> anyhow::Result<Vec<GithubActionsJob>> {
     let (jobs, prefix, base_env) = match run_type {
         RunType::PullRequest => (db.pr_jobs.clone(), "PR", &db.envs.pr_env),
-        RunType::TryJob { job_patterns, nolimit } => {
+        RunType::TryJob { job_patterns, nolimit, .. } => {
             let jobs = if let Some(patterns) = job_patterns {
                 let mut jobs: Vec<Job> = vec![];
                 let mut unknown_patterns = vec![];
@@ -365,7 +362,7 @@ fn calculate_jobs(
             // built toolchain using `rustup-toolchain-install-master`),
             // we inject the `DIST_TRY_BUILD` environment variable to the jobs
             // to tell `opt-dist` to make the build faster by skipping certain steps.
-            if let RunType::TryJob { job_patterns, nolimit: _ } = run_type {
+            if let RunType::TryJob { job_patterns, nolimit: _, fail_fast: _ } = run_type {
                 if job_patterns.is_none() {
                     env.insert(
                         "DIST_TRY_BUILD".to_string(),
@@ -382,7 +379,6 @@ fn calculate_jobs(
                 continue_on_error: job.continue_on_error,
                 free_disk: job.free_disk,
                 doc_url: job.doc_url,
-                codebuild: job.codebuild,
                 required_python_version: job.required_python_version,
             }
         })
@@ -407,6 +403,10 @@ pub fn calculate_job_matrix(
     }
     jobs.sort_by_key(|j| j.name.clone());
 
+    let fail_fast = match &run_type {
+        RunType::PullRequest | RunType::AutoJob | RunType::MainJob => true,
+        RunType::TryJob { fail_fast, .. } => *fail_fast,
+    };
     let run_type = match run_type {
         RunType::PullRequest => "pr",
         RunType::TryJob { .. } => "try",
@@ -417,8 +417,10 @@ pub fn calculate_job_matrix(
     eprintln!("Output");
     eprintln!("jobs={jobs:?}");
     eprintln!("run_type={run_type}");
+    eprintln!("fail_fast={fail_fast}");
     println!("jobs={}", serde_json::to_string(&jobs)?);
     println!("run_type={run_type}");
+    println!("fail_fast={fail_fast}");
 
     Ok(())
 }

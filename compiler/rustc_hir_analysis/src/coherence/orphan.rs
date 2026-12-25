@@ -368,7 +368,9 @@ fn orphan_check<'tcx>(
                 for (arg, id_arg) in
                     std::iter::zip(args, ty::GenericArgs::identity_for_item(tcx, impl_def_id))
                 {
-                    let _ = infcx.at(&cause, ty::ParamEnv::empty()).eq(
+                    let _ = infcx.eq_raw(
+                        &cause,
+                        ty::ParamEnv::empty(),
                         DefineOpaqueTypes::No,
                         arg,
                         id_arg,
@@ -416,7 +418,7 @@ fn emit_orphan_check_error<'tcx>(
                 let is_foreign =
                     !trait_ref.def_id.is_local() && matches!(is_target_ty, IsFirstInputType::No);
 
-                match *ty.kind() {
+                match ty.kind() {
                     ty::Slice(_) => {
                         if is_foreign {
                             diag.subdiagnostic(diagnostics::OnlyCurrentTraitsForeign { span });
@@ -509,7 +511,7 @@ impl<'tcx> TypeVisitor<TyCtxt<'tcx>> for UncoveredTyParamCollector<'_, 'tcx> {
         if !ty.has_type_flags(ty::TypeFlags::HAS_TY_INFER) {
             return;
         }
-        let ty::Infer(ty::TyVar(vid)) = *ty.kind() else {
+        let ty::Infer(ty::TyVar(vid)) = ty.kind() else {
             return ty.super_visit_with(self);
         };
         let origin = self.infcx.type_var_origin(vid);

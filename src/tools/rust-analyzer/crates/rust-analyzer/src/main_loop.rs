@@ -322,6 +322,7 @@ impl GlobalState {
         let was_quiescent = self.is_quiescent();
 
         let mut cancellation_time = None;
+        let mut gc_elapsed = None;
         match event {
             Event::Lsp(msg) => match msg {
                 lsp_server::Message::Request(req) => self.on_new_request(loop_start, req),
@@ -392,7 +393,7 @@ impl GlobalState {
                             ));
                         }
                         PrimeCachesProgress::End { cancelled } => {
-                            self.analysis_host.trigger_garbage_collection();
+                            gc_elapsed = Some(self.collect_garbage());
                             self.prime_caches_queue.op_completed(());
                             if cancelled {
                                 self.prime_caches_queue
@@ -516,7 +517,6 @@ impl GlobalState {
             (None, None) => None,
         };
 
-        let mut gc_elapsed = None;
         if self.is_quiescent() {
             let became_quiescent = !was_quiescent;
             if became_quiescent {
@@ -582,10 +582,7 @@ impl GlobalState {
                 && self.fmt_pool.handle.is_empty()
                 && current_revision != self.last_gc_revision
             {
-                let gc_start = Instant::now();
-                self.analysis_host.trigger_garbage_collection();
-                self.last_gc_revision = self.analysis_host.raw_database().nonce_and_revision().1;
-                gc_elapsed = Some(gc_start.elapsed());
+                gc_elapsed = Some(self.collect_garbage());
             }
         }
 
@@ -645,6 +642,13 @@ impl GlobalState {
         }
     }
 
+    fn collect_garbage(&mut self) -> Duration {
+        let gc_start = Instant::now();
+        self.analysis_host.trigger_garbage_collection();
+        self.last_gc_revision = self.analysis_host.raw_database().nonce_and_revision().1;
+        gc_start.elapsed()
+    }
+
     fn prime_caches(&mut self, cause: String) {
         let scope = self.compute_priming_scope();
         tracing::debug!(%cause, scope_size = scope.len(), "will prime caches");
@@ -672,7 +676,11 @@ impl GlobalState {
             let vfs = &self.vfs.read().0;
             self.mem_docs
                 .iter()
-                .map(|path| vfs.file_id(path).unwrap())
+                .filter_map(|path| {
+                    // Ignore paths that aren't in the VFS, such as library
+                    // files that we aren't watching for changes.
+                    vfs.file_id(path)
+                })
                 .filter_map(|(file_id, excluded)| {
                     (excluded == vfs::FileExcluded::No).then_some(file_id)
                 })
@@ -774,7 +782,11 @@ impl GlobalState {
         let subscriptions = self
             .mem_docs
             .iter()
-            .map(|path| self.vfs.read().0.file_id(path).unwrap())
+            .filter_map(|path| {
+                // Ignore paths that aren't in the VFS, such as library
+                // files that we aren't watching for changes.
+                self.vfs.read().0.file_id(path)
+            })
             .filter_map(|(file_id, excluded)| {
                 (excluded == vfs::FileExcluded::No).then_some(file_id)
             })
@@ -1034,11 +1046,15 @@ impl GlobalState {
 
                 let mut message = format!("{n_done}/{n_total}");
                 if let Some(dir) = dir {
+                    let common_std = "lib/rustlib/src/rust";
                     message += &format!(
                         ": {}",
                         match dir.strip_prefix(self.config.workspace_root_for(&dir)) {
                             Some(relative_path) => relative_path.as_utf8_path(),
-                            None => dir.as_ref(),
+                            None => match dir.short_relative_by(common_std) {
+                                Some(short) => short.as_ref(),
+                                None => dir.as_ref(),
+                            },
                         }
                     );
                 }

@@ -149,8 +149,13 @@ pub struct MiriConfig {
     pub native_lib: Vec<PathBuf>,
     /// Whether to enable the new native lib tracing system.
     pub native_lib_enable_tracing: bool,
-    /// Run a garbage collector for BorTags every N basic blocks.
+    /// Run a garbage collector for BorTags every N basic blocks. `0` disables the GC entirely.
     pub gc_interval: u32,
+    /// Run a garbage collector every N visited Tree Borrows nodes. `0` falls back to
+    /// the basic block-based `gc_interval`.
+    pub gc_visit_interval: u32,
+    /// Only garbage collect Tree Borrows trees that have more than this many nodes.
+    pub gc_min_size: usize,
     /// The number of CPUs to be reported by miri.
     pub num_cpus: u32,
     /// Requires Miri to emulate pages of a certain size.
@@ -171,6 +176,8 @@ pub struct MiriConfig {
     pub short_fd_operations: bool,
     /// A list of crates that are considered user-relevant.
     pub user_relevant_crates: Vec<String>,
+    /// Whether to error when encountering an unknown weak symbol, `dlsym`, or syscall.
+    pub error_on_unknown_optional_symbols: bool,
 }
 
 impl Default for MiriConfig {
@@ -204,6 +211,8 @@ impl Default for MiriConfig {
             native_lib: vec![],
             native_lib_enable_tracing: false,
             gc_interval: 10_000,
+            gc_visit_interval: 20_000,
+            gc_min_size: 64,
             num_cpus: 1,
             page_size: None,
             collect_leak_backtraces: true,
@@ -214,6 +223,7 @@ impl Default for MiriConfig {
             float_rounding_error: FloatRoundingErrorMode::Random,
             short_fd_operations: true,
             user_relevant_crates: vec![],
+            error_on_unknown_optional_symbols: false,
         }
     }
 }
@@ -403,7 +413,8 @@ pub fn create_ecx<'tcx>(
         ImmTy::from_int(i64::try_from(config.args.len()).unwrap(), ecx.machine.layouts.isize);
     let argv = {
         // Put each argument in memory, collect pointers.
-        let mut argvs = Vec::<Immediate<Provenance>>::with_capacity(config.args.len());
+        let mut argvs =
+            Vec::<Immediate<Provenance>>::with_capacity(config.args.len().strict_add(1));
         for arg in config.args.iter() {
             // Make space for `0` terminator.
             let size = u64::try_from(arg.len()).unwrap().strict_add(1);
@@ -414,6 +425,8 @@ pub fn create_ecx<'tcx>(
             ecx.mark_immutable(&arg_place);
             argvs.push(arg_place.to_ref(&ecx));
         }
+        // Add trailing null.
+        argvs.push(Immediate::Scalar(Scalar::null_ptr(&ecx)));
         // Make an array with all these pointers, in the Miri memory.
         let u8_ptr_type = Ty::new_imm_ptr(tcx, tcx.types.u8);
         let u8_ptr_ptr_type = Ty::new_imm_ptr(tcx, u8_ptr_type);

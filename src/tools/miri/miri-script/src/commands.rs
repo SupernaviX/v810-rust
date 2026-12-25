@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, BufWriter};
+use std::io::{self, BufRead, BufReader, BufWriter, IsTerminal, Write};
 use std::path::PathBuf;
 use std::{env, process};
 
@@ -75,7 +75,7 @@ impl Command {
 
         // `toolchain` goes first as it could affect the others
         if config.auto.toolchain {
-            Self::toolchain(None, None, vec![], config)?;
+            Self::toolchain(None, None, vec![], config, /* is_auto */ true)?;
         }
         if config.auto.fmt {
             Self::fmt(vec![])?;
@@ -119,7 +119,7 @@ impl Command {
             Command::Bench { target, no_install, save_baseline, load_baseline, benches } =>
                 Self::bench(target, no_install, save_baseline, load_baseline, benches),
             Command::Toolchain { name, commit, flags } =>
-                Self::toolchain(name, commit, flags, config),
+                Self::toolchain(name, commit, flags, config, /* is_auto */ false),
             Command::Squash => Self::squash(),
         }
     }
@@ -129,6 +129,7 @@ impl Command {
         new_commit: Option<String>,
         flags: Vec<String>,
         config: &Config,
+        is_auto: bool,
     ) -> Result<()> {
         let name =
             name.as_deref().or(config.toolchain.name.as_deref()).unwrap_or(Toolchain::DEFAULT_NAME);
@@ -161,6 +162,24 @@ impl Command {
             }
             return Ok(());
         }
+        // If we are in auto mode and running interactively, confirm with the user.
+        if is_auto && io::stdin().is_terminal() {
+            let mut buf = String::new();
+            print!(
+                "I will install/replace the `{name}` toolchain with commit {new_commit}. Proceed? [Y/n] "
+            );
+            io::stdout().flush()?;
+            io::stdin().read_line(&mut buf)?;
+            let proceed = match buf.trim().to_lowercase().as_ref() {
+                // Proceed.
+                "" | "y" | "yes" => true,
+                "n" | "no" => false,
+                a => bail!("invalid answer `{}`", a),
+            };
+            if !proceed {
+                return Ok(());
+            }
+        }
 
         // Compute rustup-toolchain-install-master flags for additional components.
         let components =
@@ -177,9 +196,12 @@ impl Command {
         cmd!(sh, "cargo clean").run()?;
         // Call `cargo metadata` on the sources in case that changes the lockfile
         // (works around <https://github.com/rust-lang/rust-analyzer/issues/23392>).
+        // Need to set `CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow` otherwise lockfiles with
+        // newer packages get rejected; that's fine as everything is already pinned in the lockfile.
         let sysroot = cmd!(sh, "rustc --print sysroot").read()?;
         let sysroot = sysroot.trim();
-        cmd!(sh, "cargo metadata --format-version 1 --manifest-path {sysroot}/lib/rustlib/rustc-src/rust/compiler/rustc/Cargo.toml").ignore_stdout().run()?;
+        cmd!(sh, "cargo metadata --format-version 1 --manifest-path {sysroot}/lib/rustlib/rustc-src/rust/compiler/rustc/Cargo.toml")
+            .ignore_stdout().env("CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE", "allow").run()?;
         Ok(())
     }
 

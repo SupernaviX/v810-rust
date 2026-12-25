@@ -18,7 +18,6 @@ use rustc_attr_parsing::eval_config_entry;
 use rustc_data_structures::fx::{FxHashSet, FxIndexSet};
 use rustc_data_structures::jobserver;
 use rustc_data_structures::memmap::Mmap;
-use rustc_data_structures::temp_dir::MaybeTempDir;
 use rustc_errors::DiagCtxtHandle;
 use rustc_fs_util::{TempDirBuilder, fix_windows_verbatim_for_gcc, try_canonicalize};
 use rustc_hir::def_id::{CrateNum, LOCAL_CRATE};
@@ -33,9 +32,11 @@ use rustc_middle::middle::dependency_format::Linkage;
 use rustc_middle::middle::exported_symbols::SymbolExportKind;
 use rustc_session::config::{
     self, CFGuard, DebugInfo, InstrumentMcount, JobsMode, LinkerFeaturesCli, LinkerJobs,
-    OutFileName, OutputFilenames, OutputType, PrintKind, SplitDwarfKind, Strip,
+    OutFileName, OutputFilenames, PrintKind, SplitDwarfKind, Strip,
 };
-use rustc_session::output::{check_file_is_writeable, invalid_output_for_target, out_filename};
+use rustc_session::output::{
+    OutputType, check_file_is_writeable, invalid_output_for_target, out_filename,
+};
 use rustc_session::search_paths::PathKind;
 /// For all the linkers we support, and information they might
 /// need out of the shared crate context before we get rid of it.
@@ -48,6 +49,7 @@ use rustc_target::spec::{
     LinkSelfContainedDefault, LinkerFeatures, LinkerFlavor, LinkerFlavorCli, Lld, Os, RelocModel,
     RelroLevel, SanitizerSet, SplitDebuginfo,
 };
+use tempfile::TempDir;
 use tracing::{debug, info, warn};
 
 use super::archive::{
@@ -310,23 +312,18 @@ pub fn link_binary(
     codegen_backend: &'static str,
 ) {
     let _timer = sess.timer("link_binary");
-    let output_metadata = sess.opts.output_types.contains_key(&OutputType::Metadata);
     let mut tempfiles_for_stdout_output: Vec<PathBuf> = Vec::new();
     let mut rmeta_link_cache = RmetaLinkCache::default();
 
-    if outputs.outputs.should_link() {
-        sess.time("check_externally_implementable_item_linkage", || {
-            check_externally_implementable_item_linkage(sess, &crate_info);
-        });
-        sess.dcx().abort_if_errors();
-    }
+    sess.time("check_externally_implementable_item_linkage", || {
+        check_externally_implementable_item_linkage(sess, &crate_info);
+    });
+
+    sess.dcx().abort_if_errors();
 
     for &crate_type in &crate_info.crate_types {
         // Ignore executable crates if we have -Z no-codegen, as they will error.
-        if (sess.opts.unstable_opts.no_codegen || !sess.opts.output_types.should_codegen())
-            && !output_metadata
-            && crate_type == CrateType::Executable
-        {
+        if sess.opts.unstable_opts.no_codegen && crate_type == CrateType::Executable {
             continue;
         }
 
@@ -347,13 +344,13 @@ pub fn link_binary(
 
         if outputs.outputs.should_link() {
             let output = out_filename(sess, crate_type, outputs, crate_info.local_crate_name);
-            let tmpdir = TempDirBuilder::new()
+            let mut tmpdir = TempDirBuilder::new()
                 .prefix("rustc")
                 .tempdir_in(output.parent().unwrap_or_else(|| Path::new(".")))
                 .unwrap_or_else(|error| {
                     sess.dcx().emit_fatal(diagnostics::CreateTempDir { error })
                 });
-            let path = MaybeTempDir::new(tmpdir, sess.opts.cg.save_temps);
+            tmpdir.disable_cleanup(sess.opts.cg.save_temps);
 
             let crate_name = format!("{}", crate_info.local_crate_name);
             let out_filename = output.file_for_writing(outputs, OutputType::Exe, &crate_name);
@@ -368,7 +365,7 @@ pub fn link_binary(
                         &crate_info,
                         &metadata,
                         RlibFlavor::Normal,
-                        &path,
+                        &tmpdir,
                     )
                     .build(&out_filename, None);
                 }
@@ -381,7 +378,7 @@ pub fn link_binary(
                         &crate_info,
                         &metadata,
                         &out_filename,
-                        &path,
+                        &tmpdir,
                     );
                 }
                 _ => {
@@ -394,7 +391,8 @@ pub fn link_binary(
                         &compiled_modules,
                         &crate_info,
                         &metadata,
-                        path.as_ref(),
+                        tmpdir.as_ref(),
+                        outputs,
                         codegen_backend,
                     );
                 }
@@ -549,7 +547,7 @@ fn link_rlib<'a>(
     crate_info: &CrateInfo,
     metadata: &EncodedMetadata,
     flavor: RlibFlavor,
-    tmpdir: &MaybeTempDir,
+    tmpdir: &TempDir,
 ) -> Box<dyn ArchiveBuilder + 'a> {
     let mut ab = archive_builder_builder.new_archive_builder(sess);
 
@@ -759,7 +757,7 @@ fn link_staticlib(
     crate_info: &CrateInfo,
     metadata: &EncodedMetadata,
     out_filename: &Path,
-    tempdir: &MaybeTempDir,
+    tempdir: &TempDir,
 ) {
     info!("preparing staticlib to {:?}", out_filename);
     let mut ab = link_rlib(
@@ -1251,6 +1249,7 @@ fn link_natively(
     crate_info: &CrateInfo,
     metadata: &EncodedMetadata,
     tmpdir: &Path,
+    outputs: &OutputFilenames,
     codegen_backend: &'static str,
 ) {
     info!("preparing {:?} to {:?}", crate_type, out_filename);
@@ -1266,6 +1265,18 @@ fn link_natively(
         should_archive.then(|| tmpdir.join(out_filename.file_name().unwrap()).with_extension("so"));
     let temp_filename = archive_member.as_deref().unwrap_or(out_filename);
 
+    // Follow the same naming convention as regular codegen objects.
+    let metadata_object = outputs.temp_path_for_cgu(OutputType::Object, "rustc_link_metadata");
+    let symbols_object = outputs.temp_path_for_cgu(OutputType::Object, "rustc_link_symbols");
+
+    // Clean up the generated linker inputs even if linking fails.
+    let _cleanup = rustc_data_structures::defer(|| {
+        if !sess.opts.cg.save_temps {
+            ensure_removed(sess.dcx(), &metadata_object);
+            ensure_removed(sess.dcx(), &symbols_object);
+        }
+    });
+
     let (mut cmd, jobserver_tokens) = linker_with_args(
         &linker_path,
         flavor,
@@ -1274,6 +1285,8 @@ fn link_natively(
         rmeta_link_cache,
         crate_type,
         tmpdir,
+        &metadata_object,
+        &symbols_object,
         temp_filename,
         compiled_modules,
         crate_info,
@@ -1376,6 +1389,28 @@ fn link_natively(
             );
             for arg in cmd.take_args() {
                 if arg != "-mfix-cortex-a53-843419" {
+                    cmd.arg(arg);
+                }
+            }
+            info!("{cmd:?}");
+            continue;
+        }
+
+        // Check if linking failed with an error message that indicates the linker doesn't
+        // recognize the `--no-rosegment` option. Some targets (e.g. LoongArch) pass it by default,
+        // but older GNU ld and some other linkers do not support it. If so, re-perform the link
+        // step without it.
+        let is_no_rosegment_arg =
+            |arg: &OsString| arg == "-Wl,--no-rosegment" || arg == "--no-rosegment";
+        if matches!(flavor, LinkerFlavor::Gnu(..))
+            && unknown_arg_regex.is_match(&out)
+            && out.contains("no-rosegment")
+            && cmd.get_args().iter().any(is_no_rosegment_arg)
+        {
+            info!("linker output: {:?}", out);
+            info!("The linker does not support `--no-rosegment`. Retrying without it.");
+            for arg in cmd.take_args() {
+                if !is_no_rosegment_arg(&arg) {
                     cmd.arg(arg);
                 }
             }
@@ -1925,7 +1960,13 @@ pub fn linker_and_flavor(sess: &Session) -> (PathBuf, LinkerFlavor) {
                     }
                     LinkerFlavor::Msvc(..) => "link.exe",
                     LinkerFlavor::EmCc => {
-                        if cfg!(windows) {
+                        // Newer Emscripten releases have `emcc.exe` on Windows
+                        // rather than `emcc.bat`, which `emcc` finds.
+                        if cfg!(windows)
+                            && !env::var_os("PATH").is_some_and(|path| {
+                                env::split_paths(&path).any(|dir| dir.join("emcc.exe").is_file())
+                            })
+                        {
                             "emcc.bat"
                         } else {
                             "emcc"
@@ -2549,7 +2590,7 @@ fn add_post_link_args(cmd: &mut dyn Linker, sess: &Session, flavor: LinkerFlavor
 fn add_linked_symbol_object(
     cmd: &mut dyn Linker,
     sess: &Session,
-    tmpdir: &Path,
+    symbols_path: &Path,
     crate_type: CrateType,
     linked_symbols: &[(String, SymbolExportKind)],
     exported_symbols: &[SymbolExport],
@@ -2684,12 +2725,11 @@ fn add_linked_symbol_object(
         file.append_section_data(section, drectve.as_bytes(), 1);
     }
 
-    let path = tmpdir.join("symbols.o");
-    let result = std::fs::write(&path, file.write().unwrap());
-    if let Err(error) = result {
-        sess.dcx().emit_fatal(diagnostics::FailedToWrite { path, error });
-    }
-    cmd.add_object(&path);
+    fs::write(symbols_path, file.write().unwrap()).unwrap_or_else(|error| {
+        sess.dcx()
+            .emit_fatal(diagnostics::FailedToWrite { path: symbols_path.to_path_buf(), error })
+    });
+    cmd.add_object(symbols_path);
 }
 
 /// Add object files containing code from the current crate.
@@ -2729,7 +2769,7 @@ fn add_local_crate_metadata_objects(
     sess: &Session,
     archive_builder_builder: &dyn ArchiveBuilderBuilder,
     crate_type: CrateType,
-    tmpdir: &Path,
+    metadata_path: &Path,
     crate_info: &CrateInfo,
     metadata: &EncodedMetadata,
 ) {
@@ -2742,9 +2782,11 @@ fn add_local_crate_metadata_objects(
             &metadata,
             &crate_info.metadata_symbol,
         );
-        let obj = emit_wrapper_file(sess, &data, tmpdir, "rmeta.o");
-
-        cmd.add_object(&obj);
+        fs::write(metadata_path, data).unwrap_or_else(|error| {
+            sess.dcx()
+                .emit_fatal(diagnostics::FailedToWrite { path: metadata_path.to_path_buf(), error })
+        });
+        cmd.add_object(metadata_path);
     }
 }
 
@@ -2927,6 +2969,8 @@ fn linker_with_args(
     rmeta_link_cache: &mut RmetaLinkCache,
     crate_type: CrateType,
     tmpdir: &Path,
+    metadata_object: &Path,
+    symbols_object: &Path,
     out_filename: &Path,
     compiled_modules: &CompiledModules,
     crate_info: &CrateInfo,
@@ -2987,7 +3031,7 @@ fn linker_with_args(
     add_linked_symbol_object(
         cmd,
         sess,
-        tmpdir,
+        symbols_object,
         crate_type,
         &crate_info.linked_symbols[&crate_type],
         &export_symbols,
@@ -3029,7 +3073,7 @@ fn linker_with_args(
         sess,
         archive_builder_builder,
         crate_type,
-        tmpdir,
+        metadata_object,
         crate_info,
         metadata,
     );
@@ -3056,9 +3100,14 @@ fn linker_with_args(
         link_output_kind,
     );
 
-    if sess.opts.unstable_opts.offload.iter().any(|o| matches!(o, config::Offload::Host(_))) {
-        cmd.link_dylib_by_name("omptarget", false, true);
-        cmd.link_dylib_by_name("omp", false, true);
+    let offload_flags = &sess.opts.unstable_opts.offload;
+    if offload_flags.contains(&config::Offload::Host) {
+        if offload_flags.contains(&config::Offload::LibOffload) {
+            cmd.link_dylib_by_name("LLVMOffload", false, true);
+        } else {
+            cmd.link_dylib_by_name("omptarget", false, true);
+            cmd.link_dylib_by_name("omp", false, true);
+        }
         cmd.link_args(["-z", "nostart-stop-gc"]);
         cmd.link_arg("-rpath");
         cmd.link_arg(std::path::absolute(&*sess.target_tlib_path.dir).unwrap());
@@ -3304,8 +3353,11 @@ fn add_order_independent_options(
             "--target-cpu",
             &crate_info.target_cpu,
         ]);
-        if crate_info.target_features.len() > 0 {
-            cmd.link_arg(&format!("--target-feature={}", &crate_info.target_features.join(",")));
+        if crate_info.backend_target_features.len() > 0 {
+            cmd.link_arg(&format!(
+                "--target-feature={}",
+                &crate_info.backend_target_features.join(",")
+            ));
         }
     } else if flavor == LinkerFlavor::Bpf {
         cmd.link_args(&["--cpu", &crate_info.target_cpu]);
@@ -3759,7 +3811,10 @@ fn add_static_crate(
     bundled_lib_file_names: &FxIndexSet<Symbol>,
 ) {
     let src = &crate_info.used_crate_source[&cnum];
-    let cratepath = src.rlib.as_ref().unwrap();
+    let Some(cratepath) = src.rlib.as_ref() else {
+        let crate_name = crate_info.crate_name[&cnum];
+        sess.dcx().emit_fatal(diagnostics::LinkRlibError::NotFound { crate_name });
+    };
 
     let mut link_upstream =
         |path: &Path| cmd.link_staticlib_by_path(&rehome_lib_path(sess, path), false);

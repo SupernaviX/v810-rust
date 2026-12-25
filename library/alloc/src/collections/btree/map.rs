@@ -14,8 +14,8 @@ use super::dedup_sorted_iter::DedupSortedIter;
 use super::navigate::{LazyLeafRange, LeafRange};
 use super::node::ForceResult::*;
 use super::node::{self, Handle, NodeRef, Root, marker};
-use super::search::SearchBound;
 use super::search::SearchResult::*;
+use super::search::{SearchBound, validate_range};
 use super::set_val::SetValZST;
 use crate::alloc::{AllocatorClone, Global};
 use crate::vec::Vec;
@@ -287,10 +287,13 @@ impl<K: Clone, V: Clone, A: AllocatorClone> Clone for BTreeMap<K, V, A> {
                             // We can't destructure subtree directly
                             // because BTreeMap implements Drop
                             let (subroot, sublength) = {
-                                let subtree = ManuallyDrop::new(subtree);
+                                let mut subtree = ManuallyDrop::new(subtree);
                                 // ignore-tidy-undocumented-unsafe
                                 let root = unsafe { ptr::read(&subtree.root) };
                                 let length = subtree.length;
+                                // Get rid of the allocator to avoid a leak.
+                                // SAFETY: We have an equivalent allocator in `out_tree`.
+                                unsafe { ManuallyDrop::drop(&mut subtree.alloc) }
                                 (root, length)
                             };
 
@@ -1213,6 +1216,9 @@ impl<K, V, A: AllocatorClone> BTreeMap<K, V, A> {
 
     /// Moves all elements from `other` into `self`, leaving `other` empty.
     ///
+    /// The allocators of `self` and `other` may be swapped or cloned between them,
+    /// so either may end up holding the other's allocator.
+    ///
     /// If a key from `other` is already present in `self`, the respective
     /// value from `self` will be overwritten with the respective value from `other`.
     /// Similar to [`insert`], though, the key is not overwritten,
@@ -1449,6 +1455,7 @@ impl<K, V, A: AllocatorClone> BTreeMap<K, V, A> {
         if let Some(root) = &self.root {
             Range { inner: root.reborrow().range_search(range) }
         } else {
+            validate_range::<T, V>(&range);
             Range { inner: LeafRange::none() }
         }
     }
@@ -1489,6 +1496,7 @@ impl<K, V, A: AllocatorClone> BTreeMap<K, V, A> {
         if let Some(root) = &mut self.root {
             RangeMut { inner: root.borrow_valmut().range_search(range), _marker: PhantomData }
         } else {
+            validate_range::<T, V>(&range);
             RangeMut { inner: LeafRange::none(), _marker: PhantomData }
         }
     }

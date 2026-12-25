@@ -315,7 +315,7 @@ fn guess_start_of_code(dox: &str, range: Range<usize>) -> Option<usize> {
                 braces -= 1;
             }
             ch if ch.is_whitespace() && braces == 0 => {
-                guess = idx + 1;
+                guess = idx + ch.len_utf8();
                 break;
             }
             _ => (),
@@ -427,7 +427,7 @@ fn suggest_insertion(
         &(insert_index..insert_index),
         &item.attrs.doc_strings,
     ) {
-        lint.span_suggestion(span, message, suggestion, Applicability::MaybeIncorrect);
+        lint.span_suggestion_verbose(span, message, suggestion, Applicability::MaybeIncorrect);
     } else {
         let line_start = dox[..insert_index].rfind('\n').map_or(0, |idx| idx + 1);
         let line_end = dox[insert_index..].find('\n').map_or(dox.len(), |idx| idx + insert_index);

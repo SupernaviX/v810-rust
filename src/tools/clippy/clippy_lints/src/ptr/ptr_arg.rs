@@ -196,6 +196,7 @@ impl<'tcx> DerefTy<'tcx> {
     }
 }
 
+#[expect(clippy::too_many_lines)]
 fn check_fn_args<'cx, 'tcx: 'cx>(
     cx: &'cx LateContext<'tcx>,
     fn_sig: ty::FnSig<'tcx>,
@@ -205,8 +206,8 @@ fn check_fn_args<'cx, 'tcx: 'cx>(
     iter::zip(fn_sig.inputs(), hir_tys)
         .enumerate()
         .filter_map(move |(i, (ty, hir_ty))| {
-            if let ty::Ref(_, ty, mutability) = *ty.kind()
-                && let  ty::Adt(adt, args) = *ty.kind()
+            if let ty::Ref(_, ty, mutability) = ty.kind()
+                && let  ty::Adt(adt, args) = ty.kind()
                 && let TyKind::Ref(lt, inner_ty, _) = hir_ty.kind
                 && let TyKind::Path(QPath::Resolved(None, path)) = inner_ty.kind
                 // Check that the name as typed matches the actual name of the type.
@@ -226,7 +227,13 @@ fn check_fn_args<'cx, 'tcx: 'cx>(
                             } else {
                                 None
                             },
-                            args.type_at(0),
+                            ty::fold_regions(cx.tcx, args.type_at(0), |region, _| {
+                                if matches!(region.kind(), ty::ReBound(..)) {
+                                    cx.tcx.lifetimes.re_erased
+                                } else {
+                                    region
+                                }
+                            }),
                         ),
                     ),
                     _ if Some(adt.did()) == cx.tcx.lang_items().string() => (

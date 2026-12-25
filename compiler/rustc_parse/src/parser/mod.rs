@@ -27,18 +27,16 @@ pub(crate) use function::{FnContext, FnParseMode, FrontMatterParsingMode, IsDotD
 pub use pat::{CommaRecoveryMode, RecoverColon, RecoverComma};
 pub use path::PathStyle;
 use rustc_ast::token::{
-    self, IdentKind, InvisibleOrigin, MetaVarKind, NtExprKind, NtPatKind, Token, TokenKind,
+    self, Case, IdentKind, InvisibleOrigin, MetaVarKind, NtExprKind, NtPatKind, Token, TokenKind,
 };
 use rustc_ast::tokenstream::{
     ParserRange, ParserReplacement, Spacing, TokenCursor, TokenStream, TokenTree, WithTokens,
 };
-use rustc_ast::util::case::Case;
-use rustc_ast::util::classify;
 use rustc_ast::{
     self as ast, AnonConst, AttrArgs, AttrId, BinOpKind, ByRef, Const, CoroutineKind,
     CoroutineMarker, DUMMY_NODE_ID, DelimArgs, Expr, ExprKind, Extern, HasTokens, ImplRestriction,
     MutRestriction, Mutability, Recovered, RestrictionKind, Safety, StrLit, Visibility,
-    VisibilityKind,
+    VisibilityKind, classify,
 };
 use rustc_ast_pretty::pprust;
 use rustc_data_structures::fx::FxHashMap;
@@ -669,8 +667,8 @@ impl<'a> Parser<'a> {
             let res = match res {
                 Ok(res) => res,
                 Err(err) => {
-                    // This can occur in unusual error cases, e.g. #139445.
-                    err.delay_as_bug();
+                    // This can occur in unusual error cases, e.g. #139445 and #166849.
+                    err.emit();
                     return None;
                 }
             };
@@ -883,6 +881,10 @@ impl<'a> Parser<'a> {
                             break;
                         }
                         Err(mut expect_err) => {
+                            if !self.may_recover() {
+                                return Err(expect_err);
+                            }
+
                             let sp = self.prev_token.span.shrink_to_hi();
                             let token_str = pprust::token_kind_to_string(&exp.tok);
 
@@ -944,7 +946,7 @@ impl<'a> Parser<'a> {
                                     // Parsed successfully, therefore most probably the code only
                                     // misses a separator.
                                     expect_err
-                                        .with_span_suggestion_short(
+                                        .with_span_suggestion_label(
                                             sp,
                                             format!("missing `{token_str}`"),
                                             token_str,
@@ -1129,7 +1131,8 @@ impl<'a> Parser<'a> {
     #[inline(always)]
     fn inlined_bump_with(&mut self, (next_token, next_spacing): (Token, Spacing)) {
         // Update the current and previous tokens.
-        self.prev_token = mem::replace(&mut self.token, next_token);
+        self.prev_token = self.token;
+        self.token = next_token;
         self.token_spacing = next_spacing;
 
         // Diagnostics.
@@ -1444,6 +1447,17 @@ impl<'a> Parser<'a> {
             self.bump();
             TokenTree::Token(self.prev_token, prev_spacing)
         }
+    }
+
+    /// Clone the enclosing [`TokenTree::Delimited`].
+    ///
+    /// Panics if outside delimiters.
+    ///
+    /// Temporary method, only to be used by the declarative macro parser.
+    //
+    // FIXME(@bal-e): Remove once macro parsing stops using it, or improve it.
+    pub fn clone_enclosing_delim(&self) -> TokenTree {
+        self.token_cursor.clone_enclosing_delim()
     }
 
     pub fn parse_tokens(&mut self) -> TokenStream {
@@ -1813,6 +1827,22 @@ impl<'a> Parser<'a> {
             return Some((lhs.span, err.emit_err()));
         }
         None
+    }
+
+    fn parse_internal_syntax<N>(
+        &mut self,
+        lo: Span,
+        dispatch: fn(Symbol) -> Option<fn(&mut Self) -> PResult<'a, N>>,
+    ) -> PResult<'a, Option<(Span, N)>> {
+        let Some((ident, IdentKind::ForcedKeyword)) = self.token.ident() else { return Ok(None) };
+        let Some(parse) = dispatch(ident.name) else { return Ok(None) };
+        self.bump();
+        self.expect(exp!(OpenParen))?;
+        let node = parse(self)?;
+        self.expect(exp!(CloseParen))?;
+        let span = lo.to(self.prev_token.span);
+        self.psess.gated_spans.gate(sym::internal_syntax, span);
+        Ok(Some((span, node)))
     }
 }
 

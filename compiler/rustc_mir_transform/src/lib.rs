@@ -5,8 +5,10 @@
 #![feature(impl_trait_in_assoc_type)]
 #![feature(iterator_try_collect)]
 #![feature(option_into_flat_iter)]
+#![feature(register_tool)]
 #![feature(try_blocks)]
 #![feature(yeet_expr)]
+#![register_tool(lint)]
 // tidy-alphabetical-end
 
 use hir::ConstContext;
@@ -25,7 +27,7 @@ use rustc_middle::mir::{
     SourceInfo, Statement, StatementKind, TerminatorKind, WithRetag,
 };
 use rustc_middle::query;
-use rustc_middle::ty::{self, TyCtxt, TypeVisitableExt};
+use rustc_middle::ty::{self, TyCtxt, TypeVisitableExt, TypingEnv};
 use rustc_middle::util::Providers;
 use rustc_span::{DUMMY_SP, Spanned, bug, span_bug, sym};
 use tracing::debug;
@@ -37,6 +39,7 @@ use std::sync::LazyLock;
 
 use pass_manager::{self as pm, Lint, MirLint, MirPass, PassCtx, PassPolicy, WithMinOptLevel};
 
+mod body_is_nounwind;
 mod canonicalization;
 mod check_pointers;
 mod cost_checker;
@@ -196,7 +199,8 @@ declare_passes! {
             BeforeConstProp,
             AfterGVN,
             Final
-        };
+        },
+        RemoveUnreferencedLocals;
     mod simplify_branches : SimplifyConstCondition {
         AfterInstSimplify,
         AfterConstProp,
@@ -218,6 +222,7 @@ pub fn provide(providers: &mut Providers) {
     ffi_unwind_calls::provide(&mut providers.queries);
     shim::provide(&mut providers.queries);
     cross_crate_inline::provide(&mut providers.queries);
+    body_is_nounwind::provide(&mut providers.queries);
     providers.hooks.find_noop_landing_pads_for_instance =
         remove_noop_landing_pads::find_noop_landing_pads_for_instance;
     providers.queries = query::Providers {
@@ -236,7 +241,7 @@ pub fn provide(providers: &mut Providers) {
         promoted_mir,
         deduced_param_attrs: deduce_param_attrs::deduced_param_attrs,
         coroutine_by_move_body_def_id: coroutine::coroutine_by_move_body_def_id,
-        trivial_const: trivial_const::trivial_const_provider,
+        trivial_const: trivial_const::trivial_const,
         ..providers.queries
     };
 }
@@ -247,7 +252,7 @@ fn remap_mir_for_const_eval_select<'tcx>(
     context: hir::Constness,
 ) -> Body<'tcx> {
     for bb in body.basic_blocks.as_mut().iter_mut() {
-        let terminator = bb.terminator.as_mut().expect("invalid terminator");
+        let terminator = &mut bb.terminator;
         match terminator.kind {
             TerminatorKind::Call {
                 func: Operand::Constant(ConstOperand { ref const_, .. }),
@@ -257,8 +262,8 @@ fn remap_mir_for_const_eval_select<'tcx>(
                 unwind,
                 fn_span,
                 ..
-            } if let ty::FnDef(def_id, _) = *const_.ty().kind()
-                && tcx.is_intrinsic(def_id, sym::const_eval_select) =>
+            } if let ty::FnDef(def_id, _) = const_.ty().kind()
+                && tcx.is_rustc_intrinsic(def_id, sym::const_eval_select) =>
             {
                 let Ok([tupled_args, called_in_const, called_at_rt]) = take_array(args) else {
                     unreachable!()
@@ -329,12 +334,13 @@ fn is_mir_available(tcx: TyCtxt<'_>, def_id: LocalDefId) -> bool {
 /// Finds the full set of `DefId`s within the current crate that have
 /// MIR associated with them.
 fn mir_keys(tcx: TyCtxt<'_>, (): ()) -> FxIndexSet<LocalDefId> {
-    // All body-owners have MIR associated with them.
+    // Most body-owners have MIR associated with them...
     let mut set: FxIndexSet<_> = tcx.hir_body_owners().collect();
-
-    // Remove the fake bodies for `global_asm!`, since they're not useful
-    // to be emitted (`--emit=mir`) or encoded (in metadata).
-    set.retain(|&def_id| !matches!(tcx.def_kind(def_id), DefKind::GlobalAsm));
+    // ... except for`global_asm!` and intrinsics without fallback bodies.
+    set.retain(|&def_id| {
+        let def_kind = tcx.def_kind(def_id);
+        !matches!(def_kind, DefKind::GlobalAsm) && !tcx.is_intrinsic_that_must_be_overridden(def_id)
+    });
 
     // Coroutine-closures (e.g. async closures) have an additional by-move MIR
     // body that isn't in the HIR.
@@ -358,10 +364,36 @@ fn mir_keys(tcx: TyCtxt<'_>, (): ()) -> FxIndexSet<LocalDefId> {
         }
     }
 
+    for def_id in tcx.hir_crate_items(()).definitions() {
+        if let DefKind::Const | DefKind::AssocConst = tcx.def_kind(def_id)
+            && tcx.const_of_item(def_id).is_some()
+        {
+            set.insert(def_id);
+        }
+    }
+
     set
 }
 
 fn mir_const_qualif(tcx: TyCtxt<'_>, def: LocalDefId) -> ConstQualifs {
+    // Avoid the `mir_built` call for trivial consts.
+    if let Some((_val, ty)) = tcx.trivial_const(def) {
+        let has_mut_interior = !ty.is_trivially_freeze();
+        let needs_drop =
+            ty.needs_drop(tcx, TypingEnv::post_typeck_through_borrowck_for_mir_build(tcx, def));
+
+        // These will only fail if the set of things accepted by `trivial_const` expands.
+        assert!(!has_mut_interior);
+        assert!(!needs_drop);
+
+        return ConstQualifs {
+            has_mut_interior,
+            needs_drop,
+            needs_non_const_drop: needs_drop,
+            tainted_by_errors: None,
+        };
+    }
+
     // N.B., this `borrow()` is guaranteed to be valid (i.e., the value
     // cannot yet be stolen), because `mir_promoted()`, which steals
     // from `mir_built()`, forces this query to execute before
@@ -393,42 +425,43 @@ fn mir_const_qualif(tcx: TyCtxt<'_>, def: LocalDefId) -> ConstQualifs {
 
 /// Implementation of the `mir_built` query.
 fn mir_built(tcx: TyCtxt<'_>, def: LocalDefId) -> &Steal<Body<'_>> {
+    if tcx.is_intrinsic_that_must_be_overridden(def) {
+        span_bug!(
+            tcx.def_span(def),
+            "this intrinsic must be overridden by the codegen backend, it has no meaningful body",
+        )
+    }
+
     // Delegate to the main MIR building code in the `rustc_mir_build` crate.
     // This is the one place that is allowed to call `build_mir_inner_impl`.
     let mut body = tcx.build_mir_inner_impl(def);
 
-    // Identifying trivial consts based on their mir_built is easy, but a little wasteful.
-    // Trying to push this logic earlier in the compiler and never even produce the Body would
-    // probably improve compile time.
-    if trivial_const::trivial_const(tcx, def, || &body).is_some() {
-        // Skip all the passes below for trivial consts.
-        let body = tcx.alloc_steal_mir(body);
-        pass_manager::dump_mir_for_phase_change(tcx, &body.borrow());
-        return body;
-    }
-
     pass_manager::dump_mir_for_phase_change(tcx, &body);
 
-    pm::run_passes(
-        tcx,
-        &mut body,
-        &[
-            // This used to be part of MIR building,
-            // now done separately to separate concerns.
-            &lint_and_remove_uninhabited::LintAndRemoveUninhabited,
-            // MIR-level lints.
-            &Lint(check_inline::CheckForceInline),
-            &Lint(check_call_recursion::CheckCallRecursion),
-            &Lint(check_packed_ref::CheckPackedRef),
-            &Lint(check_const_item_mutation::CheckConstItemMutation),
-            &Lint(check_mut_restriction::CheckMutRestriction),
-            &Lint(function_item_references::FunctionItemReferences),
-            // What we need to do constant evaluation.
-            &simplify::SimplifyCfg::Initial,
-            &Lint(sanity_check::SanityCheck),
-        ],
-        None,
-    );
+    // Skip all the passes below for trivial consts.
+    if tcx.trivial_const(def).is_none() {
+        pm::run_passes(
+            tcx,
+            &mut body,
+            &[
+                // This used to be part of MIR building,
+                // now done separately to separate concerns.
+                &lint_and_remove_uninhabited::LintAndRemoveUninhabited,
+                // MIR-level lints.
+                &Lint(check_inline::CheckForceInline),
+                &Lint(check_call_recursion::CheckCallRecursion),
+                &Lint(check_packed_ref::CheckPackedRef),
+                &Lint(check_const_item_mutation::CheckConstItemMutation),
+                &Lint(check_mut_restriction::CheckMutRestriction),
+                &Lint(function_item_references::FunctionItemReferences),
+                // What we need to do constant evaluation.
+                &simplify::SimplifyCfg::Initial,
+                &Lint(sanity_check::SanityCheck),
+            ],
+            None,
+        );
+    }
+
     tcx.alloc_steal_mir(body)
 }
 
@@ -464,9 +497,6 @@ fn mir_promoted(
         tcx.ensure_done().coroutine_by_move_body_def_id(def);
     }
 
-    // the `trivial_const` query uses mir_built, so make sure it is run.
-    tcx.ensure_done().trivial_const(def);
-
     let mut body = tcx.mir_built(def).steal();
     if let Some(error_reported) = const_qualifs.tainted_by_errors {
         body.tainted_by_errors = Some(error_reported);
@@ -474,14 +504,19 @@ fn mir_promoted(
 
     // Collect `required_consts` *before* promotion, so if there are any consts being promoted
     // we still add them to the list in the outer MIR body.
-    RequiredConstsVisitor::compute_required_consts(&mut body);
+    RequiredConstsVisitor::compute_required_consts(tcx, &mut body);
 
     // What we need to run borrowck etc.
     let promote_pass = promote_consts::PromoteTemps::default();
     pm::run_passes(
         tcx,
         &mut body,
-        &[&promote_pass, &simplify::SimplifyCfg::PromoteConsts, &coverage::InstrumentCoverage],
+        &[
+            &promote_pass,
+            &simplify::SimplifyCfg::PromoteConsts,
+            &simplify::RemoveUnreferencedLocals,
+            &coverage::InstrumentCoverage,
+        ],
         Some(MirPhase::Analysis(AnalysisPhase::Initial)),
     );
 
@@ -621,7 +656,7 @@ pub fn run_analysis_to_runtime_passes<'tcx>(tcx: TyCtxt<'tcx>, body: &mut Body<'
             &[
                 &remove_uninit_drops::RemoveUninitDrops,
                 &simplify::SimplifyCfg::RemoveFalseEdges,
-                &Lint(post_drop_elaboration::CheckLiveDrops),
+                &post_drop_elaboration::CheckLiveDrops,
             ],
             None,
         );
@@ -826,7 +861,7 @@ fn inner_optimized_mir(tcx: TyCtxt<'_>, did: LocalDefId) -> Body<'_> {
     // If `mir_drops_elaborated_and_const_checked` found that the current body has unsatisfiable
     // predicates, it will shrink the MIR to a single `unreachable` terminator.
     // More generally, if MIR is a lone `unreachable`, there is nothing to optimize.
-    if let TerminatorKind::Unreachable = body.basic_blocks[START_BLOCK].terminator().kind
+    if let TerminatorKind::Unreachable = body.basic_blocks[START_BLOCK].terminator.kind
         && body.basic_blocks[START_BLOCK].statements.is_empty()
     {
         return body;

@@ -8,11 +8,13 @@ use clippy_utils::res::{MaybeDef as _, MaybeQPath as _, MaybeResPath as _};
 use clippy_utils::source::{indent_of, reindent_multiline, snippet_with_applicability, snippet_with_context};
 use clippy_utils::sugg::Sugg;
 use clippy_utils::ty::{implements_trait, is_copy};
-use clippy_utils::usage::local_used_after_expr;
+use clippy_utils::usage::{
+    local_used_after_expr, variable_names_of_block, variable_names_of_pat, variable_names_used_after_expr,
+};
 use clippy_utils::{
     eq_expr_value, fn_def_id_with_node_args, higher, is_else_clause, is_in_const_context, is_lint_allowed,
     is_none_expr, is_none_pattern, pat_and_expr_can_be_question_mark, peel_blocks, peel_blocks_with_stmt,
-    span_contains_cfg, span_contains_comment, sym,
+    peel_ref_operators, span_contains_cfg, span_contains_comment, sym,
 };
 use rustc_attr_ir::lang_items::LangItem::{self, OptionNone, OptionSome, ResultErr, ResultOk};
 use rustc_errors::Applicability;
@@ -23,7 +25,6 @@ use rustc_hir::{
 };
 use rustc_lint::{LateContext, LateLintPass, impl_lint_pass};
 use rustc_middle::ty::{self, Ty};
-use rustc_span::Span;
 use rustc_span::symbol::Symbol;
 
 declare_clippy_lint! {
@@ -387,7 +388,7 @@ fn check_arm_is_some_or_ok<'tcx>(
         return Some(if peel_blocks(arm.body).res_local_id() == Some(binding) {
             IfLetOrMatchThen::DirectReturn
         } else {
-            IfLetOrMatchThen::ManualUnwrap(val_binding.span, arm.body)
+            IfLetOrMatchThen::ManualUnwrap(val_binding, arm.body)
         });
     }
 
@@ -449,20 +450,59 @@ fn is_local_or_local_into(cx: &LateContext<'_>, expr: &Expr<'_>, val: HirId) -> 
 fn check_arms_are_try<'tcx>(
     cx: &LateContext<'tcx>,
     mode: TryMode,
+    scrutinee: &Expr<'tcx>,
     arm1: &Arm<'tcx>,
     arm2: &Arm<'tcx>,
 ) -> Option<IfLetOrMatchThen<'tcx>> {
-    (check_arm_is_none_or_err(cx, mode, arm2).then(|| check_arm_is_some_or_ok(cx, mode, arm1)))
-        .or_else(|| check_arm_is_none_or_err(cx, mode, arm1).then(|| check_arm_is_some_or_ok(cx, mode, arm2)))
-        .flatten()
+    let mut if_let_or_match_then = (check_arm_is_none_or_err(cx, mode, arm2)
+        .then(|| check_arm_is_some_or_ok(cx, mode, arm1)))
+    .or_else(|| check_arm_is_none_or_err(cx, mode, arm1).then(|| check_arm_is_some_or_ok(cx, mode, arm2)))
+    .flatten()?;
+
+    if matches!(if_let_or_match_then, IfLetOrMatchThen::DirectReturn) {
+        if is_arm_adjusted(cx, arm1) || is_arm_adjusted(cx, arm2) {
+            return None;
+        }
+
+        // hand-writing `ref` or `ref mut` in arms
+        let ref1 = arm1.pat.contains_explicit_ref_binding();
+        let ref2 = arm2.pat.contains_explicit_ref_binding();
+
+        if let Some(mutability) = ref1.or(ref2) {
+            // `as_ref()` or `as_mut()` turns `Result<T, E>` into `Result<&T, &E>`, so the `Err` arm needs to bind by
+            // the same kind of reference.
+            if matches!(mode, TryMode::Result) && ref1 != ref2 {
+                return None;
+            }
+            if_let_or_match_then = IfLetOrMatchThen::ByRef(mutability);
+        } else if let ExprKind::AddrOf(rustc_ast::BorrowKind::Ref, mutability, _) = scrutinee.kind {
+            // borrowes like `&self.field`
+            if_let_or_match_then = IfLetOrMatchThen::ByRef(mutability);
+        }
+    }
+
+    Some(if_let_or_match_then)
+}
+
+fn is_arm_adjusted(cx: &LateContext<'_>, arm: &Arm<'_>) -> bool {
+    if let ExprKind::Ret(Some(ret)) = peel_blocks_with_stmt(arm.body).kind
+        && let ExprKind::Call(_, [payload]) = ret.kind
+    {
+        let typeck = cx.typeck_results();
+        typeck.expr_ty(payload) != typeck.expr_ty_adjusted(payload)
+    } else {
+        false
+    }
 }
 
 #[derive(Debug)]
 enum IfLetOrMatchThen<'tcx> {
+    /// Return the binding from a match arm with `ref` or `ref mut`, by calling `.as_ref()` or `.as_mut()` on scrutinee.
+    ByRef(Mutability),
     /// Return the binding from an if let or match arm as is.
     DirectReturn,
     /// Working on the binding from an if let or match arm as if it comes from a `?`.
-    ManualUnwrap(Span, &'tcx Expr<'tcx>),
+    ManualUnwrap(&'tcx Pat<'tcx>, &'tcx Expr<'tcx>),
 }
 
 fn check_if_try_match<'tcx>(cx: &LateContext<'tcx>, expr: &Expr<'tcx>) {
@@ -470,7 +510,7 @@ fn check_if_try_match<'tcx>(cx: &LateContext<'tcx>, expr: &Expr<'tcx>) {
         && !expr.span.from_expansion()
         && let Some(mode) = find_try_mode(cx, scrutinee)
         && !span_contains_cfg(cx, expr.span)
-        && let Some(if_let_or_match_then) = check_arms_are_try(cx, mode, arm1, arm2)
+        && let Some(if_let_or_match_then) = check_arms_are_try(cx, mode, scrutinee, arm1, arm2)
     {
         span_lint_and_then(
             cx,
@@ -479,10 +519,27 @@ fn check_if_try_match<'tcx>(cx: &LateContext<'tcx>, expr: &Expr<'tcx>) {
             "this `match` expression can be replaced with `?`",
             |diag| {
                 let mut applicability = Applicability::MachineApplicable;
-                let scrutinee_snippet =
-                    snippet_with_applicability(cx, scrutinee.span.source_callsite(), "..", &mut applicability);
                 match if_let_or_match_then {
+                    IfLetOrMatchThen::ByRef(mutability) => {
+                        let method_call_str = match mutability {
+                            Mutability::Not => ".as_ref()",
+                            Mutability::Mut => ".as_mut()",
+                        };
+
+                        let scrutinee_no_ref_ops = peel_ref_operators(cx, scrutinee);
+                        let scrutinee_snippet =
+                            Sugg::hir_with_applicability(cx, scrutinee_no_ref_ops, "..", &mut applicability)
+                                .maybe_paren() // for suggestions on types like `Box<T>`
+                                .to_string();
+
+                        let sugg = scrutinee_snippet + method_call_str + "?";
+
+                        diag.span_suggestion(expr.span, "try instead", sugg, applicability);
+                    },
                     IfLetOrMatchThen::DirectReturn => {
+                        let scrutinee_snippet =
+                            snippet_with_applicability(cx, scrutinee.span.source_callsite(), "..", &mut applicability);
+
                         diag.span_suggestion(
                             expr.span,
                             "try instead",
@@ -490,23 +547,18 @@ fn check_if_try_match<'tcx>(cx: &LateContext<'tcx>, expr: &Expr<'tcx>) {
                             applicability,
                         );
                     },
-                    IfLetOrMatchThen::ManualUnwrap(binding_span, arm_body) => {
-                        let indent = indent_of(cx, expr.span).unwrap_or_default();
-                        let arm_body_snippet = snippet_with_applicability(cx, arm_body.span, "..", &mut applicability);
-                        let mut sugg = reindent_multiline(&arm_body_snippet, true, Some(indent));
-                        let binding_snippet = snippet_with_applicability(cx, binding_span, "..", &mut applicability);
-                        let inner_indent = " ".repeat(indent + 4);
-                        if matches!(arm_body.kind, ExprKind::Block(..)) && sugg.starts_with('{') {
-                            sugg.insert_str(
-                                1,
-                                &format!("\n{inner_indent}let {binding_snippet} = {scrutinee_snippet}?;"),
-                            );
-                        } else {
-                            let outer_indent = " ".repeat(indent);
-                            sugg = format!(
-                                "{{\n{inner_indent}let {binding_snippet} = {scrutinee_snippet}?;\n{inner_indent}{sugg}\n{outer_indent}}}"
-                            );
-                        }
+                    IfLetOrMatchThen::ManualUnwrap(binding, arm_body) => {
+                        let scrutinee_snippet =
+                            snippet_with_applicability(cx, scrutinee.span.source_callsite(), "..", &mut applicability);
+                        let sugg = build_suggestion_for_if_let_or_match(
+                            cx,
+                            expr,
+                            binding,
+                            arm_body,
+                            &scrutinee_snippet,
+                            &mut applicability,
+                            false,
+                        );
                         diag.span_suggestion(expr.span, "try instead", sugg, applicability);
                     },
                 }
@@ -548,7 +600,7 @@ fn check_if_let_some_or_err_and_early_return<'tcx>(cx: &LateContext<'tcx>, expr:
             return;
         }
 
-        // Leave `if let Some(x) = opt { .. } else { None }` to `needless_match` or `manual_map_option`.
+        // Leave `if let Some(x) = opt { .. } else { None }` to `needless_match` or `manual_map`.
         if is_option_early_return
             && if_else.is_some_and(|else_| !matches!(peel_blocks_with_stmt(else_).kind, ExprKind::Ret(_)))
         {
@@ -563,9 +615,12 @@ fn check_if_let_some_or_err_and_early_return<'tcx>(cx: &LateContext<'tcx>, expr:
             |diag| {
                 let mut applicability = Applicability::MachineApplicable;
                 let receiver_str = snippet_with_applicability(cx, let_expr.span, "..", &mut applicability);
+                let parent = cx.tcx.parent_hir_node(expr.hir_id);
+                let requires_semi = match parent {
+                    Node::Stmt(stmt) => matches!(stmt.kind, StmtKind::Expr(_)),
+                    _ => cx.typeck_results().expr_ty(expr).is_unit(),
+                };
                 if !is_option_early_return || peel_blocks(if_then).res_local_id() == Some(bind_id) {
-                    let parent = cx.tcx.parent_hir_node(expr.hir_id);
-                    let requires_semi = matches!(parent, Node::Stmt(_)) || cx.typeck_results().expr_ty(expr).is_unit();
                     let method_call_str = match by_ref {
                         ByRef::Yes(_, Mutability::Mut) => ".as_mut()",
                         ByRef::Yes(_, Mutability::Not) => ".as_ref()",
@@ -586,16 +641,72 @@ fn check_if_let_some_or_err_and_early_return<'tcx>(cx: &LateContext<'tcx>, expr:
                     return;
                 }
 
-                let mut sugg = snippet_with_applicability(cx, if_then.span, "..", &mut applicability).into_owned();
-                let binding_snippet = snippet_with_applicability(cx, field.span, "..", &mut applicability);
-                let indent = indent_of(cx, expr.span).unwrap_or_default();
-                sugg.insert_str(
-                    1,
-                    &format!("\n{}let {binding_snippet} = {receiver_str}?;", " ".repeat(indent + 4)),
+                let sugg = build_suggestion_for_if_let_or_match(
+                    cx,
+                    expr,
+                    field,
+                    if_then,
+                    &receiver_str,
+                    &mut applicability,
+                    requires_semi,
                 );
                 diag.span_suggestion(expr.span, "replace it with", sugg, applicability);
             },
         );
+    }
+}
+
+fn build_suggestion_for_if_let_or_match<'tcx>(
+    cx: &LateContext<'tcx>,
+    expr: &Expr<'tcx>,
+    pat: &Pat<'_>,
+    then: &Expr<'_>,
+    scrutinee_snippet: &str,
+    applicability: &mut Applicability,
+    mut requires_semi: bool,
+) -> String {
+    let then_snippet = snippet_with_applicability(cx, then.span, "..", applicability);
+    let pat_snippet = snippet_with_applicability(cx, pat.span, "..", applicability);
+
+    let then_is_block = matches!(then.kind, ExprKind::Block(..));
+    let sugg = if then_is_block && then_snippet.starts_with('{') {
+        then_snippet.trim_start_matches('{').trim_end_matches('}').trim()
+    } else {
+        // Add a semicolon if `then` is a block without braces, which indicates it is an assignment
+        // desugaring, e.g. `(a, b) = (c, d)`.
+        if then_is_block {
+            requires_semi = true;
+        }
+        &then_snippet
+    };
+
+    let indent = indent_of(cx, expr.span).unwrap_or_default();
+    let parent = cx.tcx.parent_hir_node(expr.hir_id);
+    let outer_indent = " ".repeat(indent);
+    if !matches!(parent, Node::Stmt(_) | Node::Block(_)) || {
+        let mut names = variable_names_of_pat(pat);
+        if let ExprKind::Block(block, _) = then.kind {
+            #[expect(
+                rustc::potential_query_instability,
+                reason = "checking if variable names are used is not sensitive to order"
+            )]
+            names.extend(variable_names_of_block(block));
+        }
+        variable_names_used_after_expr(cx, names, expr)
+    } {
+        let inner_indent = " ".repeat(indent + 4);
+        format!(
+            "{{\n{inner_indent}let {pat_snippet} = {scrutinee_snippet}?;\n{inner_indent}{}\n{outer_indent}}}",
+            reindent_multiline(sugg, true, Some(indent + 4))
+        )
+    } else {
+        // Moving the bindings out of the block can extend their lifetimes and change drop order.
+        *applicability = Applicability::MaybeIncorrect;
+        format!(
+            "let {pat_snippet} = {scrutinee_snippet}?;\n{outer_indent}{}{}",
+            reindent_multiline(sugg, true, Some(indent)),
+            if requires_semi { ";" } else { "" }
+        )
     }
 }
 

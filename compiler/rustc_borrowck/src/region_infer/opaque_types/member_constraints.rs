@@ -157,7 +157,7 @@ impl<'tcx> CollectMemberConstraintsVisitor<'_, '_, 'tcx> {
 impl<'tcx> TypeVisitor<TyCtxt<'tcx>> for CollectMemberConstraintsVisitor<'_, '_, 'tcx> {
     fn visit_region(&mut self, r: Region<'tcx>) {
         match r.kind() {
-            ty::ReBound(..) => return,
+            ty::ReBound(..) => {}
             ty::ReVar(vid) => {
                 let scc = self.rcx.constraint_sccs.scc(vid);
                 self.member_constraints.entry(scc).or_default().push(self.defining_use);
@@ -171,7 +171,7 @@ impl<'tcx> TypeVisitor<TyCtxt<'tcx>> for CollectMemberConstraintsVisitor<'_, '_,
             return;
         }
 
-        match *ty.kind() {
+        match ty.kind() {
             ty::Closure(def_id, args)
             | ty::CoroutineClosure(def_id, args)
             | ty::Coroutine(def_id, args) => self.visit_closure_args(def_id, args),

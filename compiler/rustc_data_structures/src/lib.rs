@@ -10,8 +10,6 @@
 #![allow(internal_features)]
 #![allow(rustc::default_hash_types)]
 #![allow(rustc::potential_query_instability)]
-#![cfg_attr(bootstrap, feature(pattern_type_macro))]
-#![cfg_attr(bootstrap, feature(ptr_alignment_type))]
 #![cfg_attr(test, feature(test))]
 #![deny(unsafe_op_in_unsafe_fn)]
 #![feature(allocator_ext)]
@@ -28,12 +26,14 @@
 #![feature(negative_impls)]
 #![feature(nonzero_internals)]
 #![feature(pattern_types)]
+#![feature(register_tool)]
 #![feature(rustc_attrs)]
 #![feature(sized_hierarchy)]
 #![feature(thread_id_value)]
 #![feature(trait_alias)]
 #![feature(trusted_len)]
 #![feature(type_alias_impl_trait)]
+#![register_tool(lint)]
 // tidy-alphabetical-end
 
 // This allows derive macros to reference this crate
@@ -77,7 +77,6 @@ pub mod steal;
 pub mod svh;
 pub mod sync;
 pub mod tagged_ptr;
-pub mod temp_dir;
 pub mod thousands;
 pub mod transitive_relation;
 pub mod unhash;
