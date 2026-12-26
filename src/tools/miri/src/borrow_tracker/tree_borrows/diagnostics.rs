@@ -42,7 +42,10 @@ impl AccessCause {
             Self::Explicit(kind) => format!("{rel} {kind}"),
             Self::Reborrow(kind) => format!("reborrow (acting as a {rel} {kind})"),
             Self::Dealloc => format!("deallocation (acting as a {rel} write access)"),
-            Self::FnExit(kind) => format!("protector release (acting as a {rel} {kind})"),
+            Self::FnExit(kind) =>
+                format!(
+                    "protector release (ending the restrictions for function arguments upon return, acting as a {rel} {kind})"
+                ),
         }
     }
 }
@@ -354,7 +357,7 @@ impl TbError<'_> {
                 (title, details, conflicting_tag_name)
             }
             ProtectedDisabled(before_disabled) => {
-                let conflicting_tag_name = "protected";
+                let conflicting_tag_name = "function argument";
                 let access = cause.print_as_access(/* is_foreign */ true);
                 let details = vec![
                     format!(
@@ -363,17 +366,21 @@ impl TbError<'_> {
                     format!(
                         "this {access} would cause the {conflicting_tag_name} tag {conflicting} (currently {before_disabled}) to become Disabled"
                     ),
-                    format!("protected tags must never be Disabled"),
+                    format!(
+                        "function argument tags must not become Disabled before the function returns (they are protected)"
+                    ),
                 ];
                 (title, details, conflicting_tag_name)
             }
             ProtectedDealloc => {
-                let conflicting_tag_name = "strongly protected";
+                let conflicting_tag_name = "function argument";
                 let details = vec![
                     format!(
-                        "the allocation of the accessed tag {accessed_str} also contains the {conflicting_tag_name} tag {conflicting}"
+                        "the allocation of the accessed tag {accessed_str} is also referenced by a {conflicting_tag_name} with tag {conflicting}"
                     ),
-                    format!("the {conflicting_tag_name} tag {conflicting} disallows deallocations"),
+                    format!(
+                        "when a function argument reference points to some memory, that memory cannot be freed before the function returns"
+                    ),
                 ];
                 (title, details, conflicting_tag_name)
             }
@@ -710,10 +717,11 @@ impl DisplayRepr {
                     header_top.push_str(fmt.perm.range_sep);
                 }
                 let s = range.end.to_string();
-                let l = s.chars().count() + fmt.perm.range_sep.chars().count();
+                let l = s.chars().count().strict_add(fmt.perm.range_sep.chars().count());
                 {
+                    let perm_len = fmt.perm.uninit.chars().count();
                     let target_len =
-                        fmt.perm.uninit.chars().count() + fmt.accessed.yes.chars().count() + 1;
+                        perm_len.strict_add(fmt.accessed.yes.chars().count()).strict_add(1);
                     let tot_len = target_len.max(l);
                     let header_top_pad_len = target_len.saturating_sub(l);
                     let body_pad_len = tot_len.saturating_sub(target_len);
@@ -842,7 +850,7 @@ impl DisplayRepr {
                     fmt,
                     indent,
                     protected_tags,
-                    /* is_last_child */ i + 1 == nb_children,
+                    /* is_last_child */ i.strict_add(1) == nb_children,
                     /* is_wildcard_root */ false,
                     acc,
                 );

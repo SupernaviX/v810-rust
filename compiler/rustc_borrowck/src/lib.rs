@@ -7,9 +7,11 @@
 #![feature(file_buffered)]
 #![feature(negative_impls)]
 #![feature(option_into_flat_iter)]
+#![feature(register_tool)]
 #![feature(rustc_attrs)]
 #![feature(stmt_expr_attributes)]
 #![feature(try_blocks)]
+#![register_tool(lint)]
 // tidy-alphabetical-end
 
 use std::borrow::Cow;
@@ -342,7 +344,10 @@ fn borrowck_collect_region_constraints<'tcx>(
     let move_data = MoveData::gather_moves(body, tcx, |_| true);
 
     let locals_are_invalidated_at_exit = tcx.hir_body_owner_kind(def).is_fn_or_closure();
-    let borrow_set = BorrowSet::build(tcx, body, locals_are_invalidated_at_exit, &move_data);
+    let borrow_set =
+        BorrowSet::build(tcx, body, locals_are_invalidated_at_exit, &move_data, &|region| {
+            universal_regions.to_region_vid(region)
+        });
 
     let location_map = Rc::new(DenseLocationMap::new(body));
 
@@ -873,7 +878,9 @@ impl<'a, 'tcx> ResultsVisitor<'tcx, Borrowck<'a, 'tcx>> for MirBorrowckCtxt<'a, 
                     state,
                 );
             }
-            StatementKind::Nop | StatementKind::SetDiscriminant { .. } => {
+            StatementKind::Nop
+            | StatementKind::StorageAlloc(..)
+            | StatementKind::SetDiscriminant { .. } => {
                 bug!("Statement not allowed in this MIR phase")
             }
         }
@@ -1443,7 +1450,7 @@ impl<'a, 'tcx> MirBorrowckCtxt<'a, '_, 'tcx> {
                     session_diagnostics::TailExprDropOrder {
                         borrowed,
                         callback: |diag| {
-                            explain.add_explanation_to_diagnostic(&this, diag, "", None, None);
+                            explain.add_explanation_to_diagnostic(this, diag, "", None, None);
                         },
                     },
                 );
@@ -1666,13 +1673,12 @@ impl<'a, 'tcx> MirBorrowckCtxt<'a, '_, 'tcx> {
 
             for (place_ref, proj) in place.iter_projections().rev() {
                 // Handle (a)
-                if proj == ProjectionElem::Deref {
-                    match place_ref.ty(this.body(), this.infcx.tcx).ty.kind() {
-                        // We aren't modifying a variable directly
-                        ty::Ref(_, _, hir::Mutability::Mut) => return,
-
-                        _ => {}
-                    }
+                if proj == ProjectionElem::Deref
+                    // We aren't modifying a variable directly
+                    && let ty::Ref(_, _, hir::Mutability::Mut) =
+                        place_ref.ty(this.body(), this.infcx.tcx).ty.kind()
+                {
+                    return;
                 }
 
                 // Handle (c)
@@ -2028,7 +2034,11 @@ impl<'a, 'tcx> MirBorrowckCtxt<'a, '_, 'tcx> {
                 ProjectionElem::OpaqueCast(_)
                 | ProjectionElem::Downcast(_, _)
                 | ProjectionElem::UnwrapUnsafeBinder(_)
-                | ProjectionElem::PhantomDeref => (),
+                | ProjectionElem::PhantomDeref
+                | ProjectionElem::Wrap(_) => (),
+
+                // FIXME(scrabsha):
+                ProjectionElem::View(_) => unimplemented!(),
             }
 
             place_ty = place_ty.projection_ty(tcx, elem);
@@ -2279,11 +2289,15 @@ impl<'a, 'tcx> MirBorrowckCtxt<'a, '_, 'tcx> {
                 }
 
                 ProjectionElem::PhantomDeref => {
-                    panic!("we don't allow assignments to PhantomDeref, location {location:?}");
+                    bug!("we don't allow assignments to PhantomDeref, location {location:?}");
                 }
 
                 ProjectionElem::Subslice { .. } => {
-                    panic!("we don't allow assignments to subslices, location: {location:?}");
+                    bug!("we don't allow assignments to subslices, location: {location:?}");
+                }
+
+                ProjectionElem::Wrap { .. } => {
+                    bug!("we don't allow assignments to Wrap, location: {location:?}");
                 }
 
                 ProjectionElem::Field(..) => {
@@ -2315,6 +2329,9 @@ impl<'a, 'tcx> MirBorrowckCtxt<'a, '_, 'tcx> {
                         _ => {}
                     }
                 }
+
+                // FIXME(scrabsha):
+                ProjectionElem::View(_) => unimplemented!(),
             }
         }
 
@@ -2673,7 +2690,8 @@ impl<'a, 'tcx> MirBorrowckCtxt<'a, '_, 'tcx> {
                     | ProjectionElem::Subslice { .. }
                     | ProjectionElem::OpaqueCast { .. }
                     | ProjectionElem::Downcast(..)
-                    | ProjectionElem::UnwrapUnsafeBinder(_) => {
+                    | ProjectionElem::UnwrapUnsafeBinder(_)
+                    | ProjectionElem::View(..) => {
                         let upvar_field_projection = self.is_upvar_field_projection(place);
                         if let Some(field) = upvar_field_projection {
                             let upvar = &self.upvars[field.index()];
@@ -2721,6 +2739,8 @@ impl<'a, 'tcx> MirBorrowckCtxt<'a, '_, 'tcx> {
                             self.is_mutable(place_base, is_local_mutation_allowed)
                         }
                     }
+                    // This projection is never mutable
+                    ProjectionElem::Wrap(_) => Err(place),
                 }
             }
         }
@@ -2731,7 +2751,7 @@ impl<'a, 'tcx> MirBorrowckCtxt<'a, '_, 'tcx> {
     /// be `self` in the current MIR, because that is the only time we directly access the fields
     /// of a closure type.
     fn is_upvar_field_projection(&self, place_ref: PlaceRef<'tcx>) -> Option<FieldIdx> {
-        path_utils::is_upvar_field_projection(self.infcx.tcx, &self.upvars, place_ref, self.body())
+        path_utils::is_upvar_field_projection(self.infcx.tcx, self.upvars, place_ref, self.body())
     }
 
     fn dominators(&self) -> &Dominators<BasicBlock> {

@@ -255,19 +255,27 @@ fn place_components_conflict<'tcx>(
 
                 (ProjectionElem::Deref, _, Deep)
                 | (ProjectionElem::Deref, _, AccessDepth::Drop)
-                | (ProjectionElem::PhantomDeref, _, _)
-                | (ProjectionElem::Field { .. }, _, _)
-                | (ProjectionElem::Index { .. }, _, _)
-                | (ProjectionElem::ConstantIndex { .. }, _, _)
-                | (ProjectionElem::Subslice { .. }, _, _)
-                | (ProjectionElem::OpaqueCast { .. }, _, _)
-                | (ProjectionElem::Downcast { .. }, _, _)
-                | (ProjectionElem::UnwrapUnsafeBinder(_), _, _) => {
+                | (
+                    ProjectionElem::PhantomDeref
+                    | ProjectionElem::Field { .. }
+                    | ProjectionElem::Index { .. }
+                    | ProjectionElem::ConstantIndex { .. }
+                    | ProjectionElem::Subslice { .. }
+                    | ProjectionElem::OpaqueCast { .. }
+                    | ProjectionElem::Downcast { .. }
+                    | ProjectionElem::UnwrapUnsafeBinder(_)
+                    | ProjectionElem::Wrap(_),
+                    _,
+                    _,
+                ) => {
                     // Recursive case. This can still be disjoint on a
                     // further iteration if this a shallow access and
                     // there's a deref later on, e.g., a borrow
                     // of `*x.y` while accessing `x`.
                 }
+
+                // FIXME(scrabsha):
+                (ProjectionElem::View(_), _, _) => {}
             }
         }
     }
@@ -321,6 +329,10 @@ fn place_projection_conflict<'tcx>(
         (ProjectionElem::OpaqueCast(_), ProjectionElem::OpaqueCast(_)) => {
             // casts to other types may always conflict irrespective of the type being cast to.
             debug!("place_element_conflict: DISJOINT-OR-EQ-OPAQUE");
+            Overlap::EqualOrDisjoint
+        }
+        (ProjectionElem::Wrap(_), ProjectionElem::Wrap(_)) => {
+            debug!("place_element_conflict: DISJOINT-OR-EQ-WRAP");
             Overlap::EqualOrDisjoint
         }
         (ProjectionElem::Field(f1, _), ProjectionElem::Field(f2, _)) => {
@@ -521,6 +533,30 @@ fn place_projection_conflict<'tcx>(
             debug!("place_element_conflict: DISJOINT-OR-EQ-SLICE-SUBSLICES");
             Overlap::EqualOrDisjoint
         }
+        (ProjectionElem::View(fa), ProjectionElem::View(fb)) => {
+            // PERF: this is quadric but generally ok as both `fa` and `fb`
+            // should have very few elements. In the future `fa` and `fb` will
+            // be sorted and we could make this check linear.
+            if fa.iter().any(|f| fb.contains(&f)) {
+                debug!("place_element_conflict: DISJOINT-OR-EQ-VIEW-VIEW");
+                Overlap::EqualOrDisjoint
+            } else {
+                debug!("place_element_conflict: DISJOINT-VIEW-VIEW");
+                Overlap::Disjoint
+            }
+        }
+        (ProjectionElem::View(fs), ProjectionElem::Field(f, _))
+        | (ProjectionElem::Field(f, _), ProjectionElem::View(fs)) => {
+            // PERF: in the future `fs` will be sorted and we could use this
+            // property to stop searching `fs` earlier in the happy path.
+            if fs.contains(&f) {
+                debug!("place_element_conflict: DISJOINT-OR-EQ-VIEW-FIELD");
+                Overlap::EqualOrDisjoint
+            } else {
+                debug!("place_element_conflict: DISJOINT-VIEW-FIELD");
+                Overlap::Disjoint
+            }
+        }
         (
             ProjectionElem::Deref
             | ProjectionElem::PhantomDeref
@@ -529,7 +565,9 @@ fn place_projection_conflict<'tcx>(
             | ProjectionElem::ConstantIndex { .. }
             | ProjectionElem::OpaqueCast { .. }
             | ProjectionElem::Subslice { .. }
-            | ProjectionElem::Downcast(..),
+            | ProjectionElem::Downcast(..)
+            | ProjectionElem::Wrap(_)
+            | ProjectionElem::View(..),
             _,
         ) => bug!(
             "mismatched projections in place_element_conflict: {:?} and {:?}",

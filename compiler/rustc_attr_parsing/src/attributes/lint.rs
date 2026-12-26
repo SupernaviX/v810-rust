@@ -1,14 +1,19 @@
+use rustc_ast::join_path_syms;
 use rustc_attr_ir::AttributeKind;
 use rustc_attr_ir::lint::{LintCheck, LintCheckKind};
 use rustc_attr_ir::target::{AssocCtxt, MethodKind, Target};
-use rustc_lint_defs::builtin::UNUSED_ATTRIBUTES;
-use rustc_span::sym;
-use rustc_structures::LintName;
+use rustc_lint_defs::builtin::{RENAMED_AND_REMOVED_LINTS, UNKNOWN_LINTS, UNUSED_ATTRIBUTES};
+use rustc_lint_defs::{CheckLintNameResult, LintId, LintName};
+use rustc_span::{Span, Symbol, sym};
 use thin_vec::ThinVec;
 
 use crate::attributes::{AcceptMapping, AttributeParser, AttributeStability};
 use crate::context::{AcceptContext, ExpectStringLiteral, FinalizeContext};
-use crate::diagnostics::{MalformedLintAttributeInput, MalformedLintAttributeInputHelp};
+use crate::diagnostics::{
+    DeprecatedLintName, EmptyAttributeListNote, IgnoredUnlessCrateSpecified,
+    MalformedLintAttributeInput, MalformedLintAttributeInputHelp, RemovedLint, RenamedLint,
+    RenamedLintSuggestion, UnknownLint, UnknownLintSuggestion, UnknownToolInScopedLint,
+};
 use crate::parser::{ArgParser, MetaItemOrLitParser};
 use crate::target_checking::AllowedTargets;
 use crate::target_checking::Policy::{Allow, Warn};
@@ -28,6 +33,7 @@ impl LintParser {
     fn parse(&mut self, kind: LintCheckKind, cx: &mut AcceptContext<'_, '_>, args: &ArgParser) {
         let attr_span = cx.attr_span;
         let attr_id = cx.attr_id.expect("no `AttrId` for lint attribute");
+        let mut has_invalid_reason_key = false;
 
         if let Some(list) = cx.expect_list(args, cx.attr_span) {
             let mut parsers = list.sub_parsers();
@@ -37,16 +43,16 @@ impl LintParser {
                 let p = parsers.last()?.meta_item()?;
                 let nv = p.args().as_name_value()?;
                 if !p.path().word_is(sym::reason) {
-                    // FIXME: We should recommend `reason` here
+                    has_invalid_reason_key = true;
                     cx.emit_err(MalformedLintAttributeInput {
                         span: p.span(),
-                        help: MalformedLintAttributeInputHelp::Other { kind: kind.sym() },
+                        help: MalformedLintAttributeInputHelp::Reason {
+                            reason_span: p.path().span(),
+                        },
                         kind: kind.sym(),
                     });
-                } else {
-                    parsers = &parsers[..(parsers.len() - 1)];
                 }
-
+                parsers = &parsers[..(parsers.len() - 1)];
                 let reason = nv.expect_string_literal(cx)?;
                 reason
             };
@@ -55,21 +61,60 @@ impl LintParser {
                 match item {
                     MetaItemOrLitParser::MetaItemParser(p) => {
                         match p.args() {
-                            ArgParser::NoArgs => self.lints.push(LintCheck {
-                                lint_name: LintName::new(
-                                    p.path().0.segments.iter().map(|s| s.ident.name),
-                                ),
-                                kind,
-                                attr_id,
-                                reason,
-                                attr_span,
-                                lint_span: p.span(),
-                                tool_span: if let [tool, _, ..] = &*p.path().0.segments {
-                                    Some(tool.span())
-                                } else {
-                                    None
-                                },
-                            }),
+                            ArgParser::NoArgs => {
+                                let (tool, lint_name) = match &*p.path().0.segments {
+                                    [] => unreachable!(),
+                                    [lint_name] => (None, lint_name.ident.name),
+                                    [tool, lint_name] => (Some(tool.ident), lint_name.ident.name),
+                                    // Not reachable for any builtin lints,
+                                    // but reachable using `register_tool`.
+                                    [tool, multi_segment_lint_name @ ..] => (
+                                        Some(tool.ident),
+                                        Symbol::intern(&join_path_syms(
+                                            multi_segment_lint_name
+                                                .iter()
+                                                .map(|seg| seg.ident.name),
+                                        )),
+                                    ),
+                                };
+                                let lint_name =
+                                    LintName { tool: tool.map(|tool| tool.name), name: lint_name };
+
+                                let Some((lint_ids, lint_name_normalized)) =
+                                    LintParser::check_lint_name(
+                                        lint_name,
+                                        tool.map(|tool| tool.span),
+                                        p.span(),
+                                        cx,
+                                    )
+                                else {
+                                    // Discard lint attributes with unknown lints in them
+                                    continue;
+                                };
+
+                                for lint in lint_ids {
+                                    if lint.lint.crate_level_only && cx.target != Target::Crate {
+                                        cx.emit_lint(
+                                            UNUSED_ATTRIBUTES,
+                                            IgnoredUnlessCrateSpecified {
+                                                level: kind.sym(),
+                                                lint_name: lint_name_normalized,
+                                            },
+                                            item.span(),
+                                        );
+                                        break;
+                                    }
+                                }
+
+                                self.lints.push(LintCheck {
+                                    lint_name_normalized,
+                                    lint_span: p.span(),
+                                    kind,
+                                    attr_id,
+                                    reason,
+                                    attr_span,
+                                })
+                            }
                             // We've found a `reason = "reason"` but we're not the last element.
                             ArgParser::NameValue(nv) if p.path().word_is(sym::reason) => {
                                 cx.emit_err(diagnostics::MalformedAttribute {
@@ -108,23 +153,110 @@ impl LintParser {
                 }
             }
 
-            // FIXME(164898) Lint attributes are unique because they're parsed twice with `ShouldEmit::ErrorsAndLints`
-            // To avoid emitting the lint twice, we check `cx.parse_filter`, which will be `Some` during AST linting
-            if parsers.is_empty() && cx.parse_filter.is_none() {
-                cx.emit_lint(
-                    UNUSED_ATTRIBUTES,
-                    diagnostics::Unused {
-                        attr_span,
-                        note: if list.is_empty() {
-                            diagnostics::UnusedNote::EmptyList { name: kind.sym() }
-                        } else {
-                            diagnostics::UnusedNote::NoLints { name: kind.sym() }
-                        },
-                    },
+            if parsers.is_empty() && !has_invalid_reason_key {
+                cx.adcx().warn_empty_attribute(
                     attr_span,
+                    Some(EmptyAttributeListNote::Lints { name: kind.sym() }),
                 );
             }
         }
+    }
+
+    fn check_lint_name<'sess>(
+        lint_name: LintName,
+        tool_span: Option<Span>,
+        lint_span: Span,
+        cx: &mut AcceptContext<'_, 'sess>,
+    ) -> Option<(&'sess [LintId], LintName)> {
+        let lint_result =
+            cx.sess.lint_store.as_ref().unwrap().check_lint_name(lint_name, cx.lint_tools.unwrap());
+
+        let (ids, name) = match lint_result {
+            CheckLintNameResult::Ok(ids) => (ids, lint_name),
+
+            CheckLintNameResult::Tool(ids, new_lint_name) => {
+                let name = match new_lint_name {
+                    None => lint_name,
+                    Some(replacement) => {
+                        cx.emit_lint(
+                            RENAMED_AND_REMOVED_LINTS,
+                            DeprecatedLintName { lint_name, suggestion: lint_span, replacement },
+                            lint_span,
+                        );
+                        replacement
+                    }
+                };
+                (ids, name)
+            }
+
+            CheckLintNameResult::MissingTool => {
+                // If `MissingTool` is returned, then either the lint does not
+                // exist in the tool or the code was not compiled with the tool and
+                // therefore the lint was never added to the `LintStore`. To detect
+                // this is the responsibility of the lint tool.
+                return None;
+            }
+
+            CheckLintNameResult::NoTool(tool_name) => {
+                cx.emit_err(UnknownToolInScopedLint {
+                    span: Some(tool_span.unwrap()),
+                    tool_name,
+                    lint_name,
+                    is_nightly_build: cx.sess.is_nightly_build(),
+                });
+                return None;
+            }
+
+            CheckLintNameResult::Renamed(replacement) => {
+                let suggestion =
+                    RenamedLintSuggestion::WithSpan { suggestion: lint_span, replacement };
+                cx.emit_lint(
+                    RENAMED_AND_REMOVED_LINTS,
+                    RenamedLint { name: lint_name, replacement, suggestion },
+                    lint_span,
+                );
+
+                // If this lint was renamed, apply the new lint instead of ignoring the
+                // attribute. Ignore any errors or warnings that happen because the new
+                // name is inaccurate.
+                let replace_check = cx
+                    .sess
+                    .lint_store
+                    .as_ref()
+                    .unwrap()
+                    .check_lint_name(replacement, cx.lint_tools.unwrap());
+                let (CheckLintNameResult::Ok(ids) | CheckLintNameResult::Tool(ids, _)) =
+                    replace_check
+                else {
+                    panic!(
+                        "renamed lint does not exist: {lint_name} => {replacement}\n{replace_check:?}"
+                    );
+                };
+
+                (ids, replacement)
+            }
+
+            CheckLintNameResult::Removed(reason) => {
+                cx.emit_lint(
+                    RENAMED_AND_REMOVED_LINTS,
+                    RemovedLint { name: lint_name, reason },
+                    lint_span,
+                );
+                return None;
+            }
+
+            CheckLintNameResult::NoLint(suggestion) => {
+                let suggestion =
+                    suggestion.map(|(replacement, from_rustc)| UnknownLintSuggestion::WithSpan {
+                        suggestion: lint_span,
+                        replacement,
+                        from_rustc,
+                    });
+                cx.emit_lint(UNKNOWN_LINTS, UnknownLint { name: lint_name, suggestion }, lint_span);
+                return None;
+            }
+        };
+        Some((ids, name))
     }
 }
 
@@ -200,7 +332,7 @@ impl AttributeParser for LintParser {
             Warn(Target::MacroCall),
         ])
     };
-    fn finalize(self, _cx: &FinalizeContext<'_, '_>) -> Option<AttributeKind> {
+    fn finalize(self, _cx: &mut FinalizeContext<'_, '_>) -> Option<AttributeKind> {
         if self.lints.is_empty() { None } else { Some(AttributeKind::LintCheck(self.lints)) }
     }
 }

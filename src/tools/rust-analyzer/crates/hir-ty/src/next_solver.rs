@@ -28,8 +28,6 @@ mod structural_normalize;
 mod ty;
 pub mod util;
 
-use std::{mem::ManuallyDrop, sync::OnceLock};
-
 pub use allocation::*;
 pub use binder::*;
 pub use consts::*;
@@ -39,12 +37,21 @@ pub use interner::*;
 pub use opaques::*;
 pub use predicate::*;
 pub use region::*;
-use rustc_type_ir::MayBeErased;
 pub use solver::*;
 pub use ty::*;
 
 pub use crate::lower::ImplTraitIdx;
 pub use rustc_ast_ir::Mutability;
+
+use std::{mem::ManuallyDrop, sync::OnceLock};
+
+use base_db::Crate;
+use rustc_type_ir::{BoundVar, BoundVarIndexKind, InferTy, MayBeErased, RegionVid, TyVid};
+
+use crate::{
+    db::HirDatabase,
+    next_solver::infer::{DbInternerInferExt, InferCtxt},
+};
 
 pub type Binder<'db, T> = rustc_type_ir::Binder<DbInterner<'db>, T>;
 pub type EarlyBinder<'db, T> = rustc_type_ir::EarlyBinder<DbInterner<'db>, T>;
@@ -60,6 +67,30 @@ pub type TypingMode<'db, S = MayBeErased> = rustc_type_ir::TypingMode<DbInterner
 pub type TypeError<'db> = rustc_type_ir::error::TypeError<DbInterner<'db>>;
 pub type QueryResult<'db> = rustc_type_ir::solve::QueryResult<DbInterner<'db>>;
 pub type FxIndexMap<K, V> = rustc_type_ir::data_structures::IndexMap<K, V>;
+
+/// The environment in which to do trait solving.
+#[derive(Clone, Copy)]
+pub struct TypingEnv<'db> {
+    pub typing_mode: TypingMode<'db>,
+    pub krate: Crate,
+    pub param_env: ParamEnv<'db>,
+}
+
+impl<'db> TypingEnv<'db> {
+    #[inline]
+    pub fn interner(&self, db: &'db dyn HirDatabase) -> DbInterner<'db> {
+        DbInterner::new_with(db, self.krate)
+    }
+
+    #[inline]
+    pub fn infcx(&self, db: &'db dyn HirDatabase) -> InferCtxt<'db> {
+        self.interner(db).infer_ctxt().build(self.typing_mode)
+    }
+}
+
+const NUM_PREINTERNED_TY_VARS: usize = 1024;
+const NUM_PREINTERNED_REGION_VARS: usize = 256;
+const NUM_PREINTERNED_CANONICAL_BOUNDS: usize = 128;
 
 pub struct DefaultTypes<'db> {
     pub usize: Ty<'db>,
@@ -93,17 +124,26 @@ pub struct DefaultTypes<'db> {
     /// `*mut ()`
     pub mut_unit_ptr: Ty<'db>,
     pub dyn_trait_dummy_self: Ty<'db>,
+    ty_vars: [Ty<'db>; NUM_PREINTERNED_TY_VARS],
+    canonical_bound: [Ty<'db>; NUM_PREINTERNED_CANONICAL_BOUNDS],
 }
 
 pub struct DefaultConsts<'db> {
     pub error: Const<'db>,
     pub u8_values: [Const<'db>; 256],
+    pub unit: Const<'db>,
+    pub true_: Const<'db>,
+    pub false_: Const<'db>,
+    /// Use [`ValTree::zst`] instead.
+    pub valtree_zst: ValTree<'db>,
 }
 
 pub struct DefaultRegions<'db> {
     pub error: Region<'db>,
     pub statik: Region<'db>,
     pub erased: Region<'db>,
+    re_vars: [Region<'db>; NUM_PREINTERNED_REGION_VARS],
+    canonical_bound: [Region<'db>; NUM_PREINTERNED_CANONICAL_BOUNDS],
 }
 
 pub struct DefaultEmpty<'db> {
@@ -135,6 +175,34 @@ pub struct DefaultAny<'db> {
     pub coroutine_captures_by_ref_bound_var_kinds: BoundVarKinds<'db>,
 }
 
+impl<'db> DbInterner<'db> {
+    #[inline]
+    fn preinterned_ty_var(&self, vid: TyVid) -> Option<Ty<'db>> {
+        let index = vid.as_usize();
+        (index < NUM_PREINTERNED_TY_VARS).then(|| self.default_types().types.ty_vars[index])
+    }
+
+    #[inline]
+    fn preinterned_region_var(&self, vid: RegionVid) -> Option<Region<'db>> {
+        let index = vid.as_usize();
+        (index < NUM_PREINTERNED_REGION_VARS).then(|| self.default_types().regions.re_vars[index])
+    }
+
+    #[inline]
+    fn preinterned_canonical_bound_ty(&self, var: BoundVar) -> Option<Ty<'db>> {
+        let index = var.as_usize();
+        (index < NUM_PREINTERNED_CANONICAL_BOUNDS)
+            .then(|| self.default_types().types.canonical_bound[index])
+    }
+
+    #[inline]
+    fn preinterned_canonical_bound_region(&self, var: BoundVar) -> Option<Region<'db>> {
+        let index = var.as_usize();
+        (index < NUM_PREINTERNED_CANONICAL_BOUNDS)
+            .then(|| self.default_types().regions.canonical_bound[index])
+    }
+}
+
 impl std::fmt::Debug for DefaultAny<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DefaultAny").finish_non_exhaustive()
@@ -157,6 +225,12 @@ pub fn default_types<'db>() -> &'db DefaultAny<'db> {
             // We need to increase the refcount (forever), so that the types won't be freed.
             let ty = ManuallyDrop::new(ty.store());
             ty.as_ref()
+        };
+        let create_valtree = |kind| {
+            let vt = ValTree::new(kind);
+            // We need to increase the refcount (forever), so that the types won't be freed.
+            let vt = ManuallyDrop::new(vt.store());
+            vt.as_ref()
         };
         let create_region = |kind| {
             let ty = Region::new_without_interner(kind);
@@ -247,9 +321,12 @@ pub fn default_types<'db>() -> &'db DefaultAny<'db> {
         let statik = create_region(RegionKind::ReStatic);
         let empty_tys = create_tys(&[]);
         let unit = create_ty(TyKind::Tuple(empty_tys));
+        let bool = create_ty(TyKind::Bool);
         let u8 = create_ty(TyKind::Uint(rustc_ast_ir::UintTy::U8));
         let u8_slice = create_ty(TyKind::Slice(u8));
         let static_u8_slice = create_ty(TyKind::Ref(statik, u8_slice, Mutability::Not));
+        let empty_consts = create_consts(&[]);
+        let valtree_zst = create_valtree(ValTreeKind::Branch(empty_consts));
         DefaultAny {
             types: DefaultTypes {
                 usize: create_ty(TyKind::Uint(rustc_ast_ir::UintTy::Usize)),
@@ -269,7 +346,7 @@ pub fn default_types<'db>() -> &'db DefaultAny<'db> {
                 f64: create_ty(TyKind::Float(rustc_ast_ir::FloatTy::F64)),
                 f128: create_ty(TyKind::Float(rustc_ast_ir::FloatTy::F128)),
                 unit,
-                bool: create_ty(TyKind::Bool),
+                bool,
                 char: create_ty(TyKind::Char),
                 str,
                 never: create_ty(TyKind::Never),
@@ -279,7 +356,16 @@ pub fn default_types<'db>() -> &'db DefaultAny<'db> {
                 static_u8_slice,
                 mut_unit_ptr: create_ty(TyKind::RawPtr(unit, rustc_ast_ir::Mutability::Mut)),
                 // This type must not appear anywhere except here.
-                dyn_trait_dummy_self: create_ty(TyKind::Infer(rustc_type_ir::InferTy::FreshTy(0))),
+                dyn_trait_dummy_self: create_ty(TyKind::Infer(InferTy::FreshTy(0))),
+                ty_vars: std::array::from_fn(|vid| {
+                    create_ty(TyKind::Infer(InferTy::TyVar(TyVid::from_usize(vid))))
+                }),
+                canonical_bound: std::array::from_fn(|var| {
+                    create_ty(TyKind::Bound(
+                        BoundVarIndexKind::Canonical,
+                        BoundTy { var: BoundVar::from_usize(var), kind: BoundTyKind::Anon },
+                    ))
+                }),
             },
             consts: DefaultConsts {
                 error: create_const(ConstKind::Error(ErrorGuaranteed)),
@@ -289,11 +375,30 @@ pub fn default_types<'db>() -> &'db DefaultAny<'db> {
                         value: ValTree::new(ValTreeKind::Leaf(ScalarInt::from(u8_value as u8))),
                     }))
                 }),
+                unit: create_const(ConstKind::Value(ValueConst { ty: unit, value: valtree_zst })),
+                true_: create_const(ConstKind::Value(ValueConst {
+                    ty: bool,
+                    value: create_valtree(ValTreeKind::Leaf(ScalarInt::TRUE)),
+                })),
+                false_: create_const(ConstKind::Value(ValueConst {
+                    ty: bool,
+                    value: create_valtree(ValTreeKind::Leaf(ScalarInt::FALSE)),
+                })),
+                valtree_zst,
             },
             regions: DefaultRegions {
                 error: create_region(RegionKind::ReError(ErrorGuaranteed)),
                 statik,
                 erased: create_region(RegionKind::ReErased),
+                re_vars: std::array::from_fn(|vid| {
+                    create_region(RegionKind::ReVar(RegionVid::from_usize(vid)))
+                }),
+                canonical_bound: std::array::from_fn(|var| {
+                    create_region(RegionKind::ReBound(
+                        BoundVarIndexKind::Canonical,
+                        BoundRegion { var: BoundVar::from_usize(var), kind: BoundRegionKind::Anon },
+                    ))
+                }),
             },
             empty: DefaultEmpty {
                 tys: empty_tys,
@@ -307,7 +412,7 @@ pub fn default_types<'db>() -> &'db DefaultAny<'db> {
                 bound_existential_predicates: create_bound_existential_predicates(&[]),
                 clauses: create_clauses(&[]),
                 region_assumptions: create_region_assumptions(&[]),
-                consts: create_consts(&[]),
+                consts: empty_consts,
                 projection: create_projection(&[]),
             },
             one_invariant: create_variances_of(&[rustc_type_ir::Variance::Invariant]),

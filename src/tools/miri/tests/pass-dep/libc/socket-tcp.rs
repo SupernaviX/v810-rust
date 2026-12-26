@@ -3,6 +3,7 @@
 //@run-native
 
 #[path = "../../utils/libc.rs"]
+#[macro_use]
 mod libc_utils;
 #[path = "../../utils/mod.rs"]
 mod utils;
@@ -14,6 +15,12 @@ use std::{mem, ptr, thread};
 use libc_utils::*;
 
 const TEST_BYTES: &[u8] = b"these are some test bytes!";
+
+const TCP_KEEPIDLE: libc::c_int = cfg_select! {
+    // On macOS the TCP_KEEPIDLE socket option is called TCP_KEEPALIVE.
+    target_os = "macos" => libc::TCP_KEEPALIVE,
+    _ => libc::TCP_KEEPIDLE,
+};
 
 fn yield_now() {
     if cfg!(miri) {
@@ -44,6 +51,7 @@ fn main() {
     test_sendto();
     test_readv();
     test_writev();
+    test_sendmsg_vectored();
 
     test_getsockname_ipv4_connect();
 
@@ -57,6 +65,9 @@ fn main() {
     test_sockopt_sndtimeo();
     test_sockopt_rcvtimeo();
     test_sockopt_reuseaddr();
+    test_sockopt_keepidle();
+    test_sockopt_keepintvl();
+    test_sockopt_keepcnt();
 
     test_unblock_after_socket_close();
 }
@@ -87,7 +98,7 @@ fn test_bind_twice() {
 /// Test that invoking `bind` on an already connected client
 /// TCP socket returns EINVAL.
 fn test_bind_connected() {
-    let (server_sockfd, addr) = net::make_listener_ipv4().unwrap();
+    let (server_sockfd, addr) = net::make_tcp_listener_ipv4().unwrap();
     let client_sockfd =
         unsafe { errno_result(libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0)).unwrap() };
 
@@ -156,7 +167,7 @@ fn test_listen() {
 /// Test that `listen` returns EINVAL for a client TCP socket which
 /// is already connected to a peer socket.
 fn test_listen_connected() {
-    let (server_sockfd, addr) = net::make_listener_ipv4().unwrap();
+    let (server_sockfd, addr) = net::make_tcp_listener_ipv4().unwrap();
     let client_sockfd =
         unsafe { errno_result(libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0)).unwrap() };
 
@@ -173,7 +184,7 @@ fn test_listen_connected() {
 /// Test that `listen` succeeds for a server TCP socket which is already
 /// listening.
 fn test_listen_listening() {
-    let (server_sockfd, _) = net::make_listener_ipv4().unwrap();
+    let (server_sockfd, _) = net::make_tcp_listener_ipv4().unwrap();
 
     // Invoking `listen` multiple times should be allowed as it can be used to change
     // the backlog value.
@@ -186,7 +197,7 @@ fn test_listen_listening() {
 /// - Connecting when the server is already accepting
 /// - Accepting when there is already an incoming connection
 fn test_accept_connect() {
-    let (server_sockfd, addr) = net::make_listener_ipv4().unwrap();
+    let (server_sockfd, addr) = net::make_tcp_listener_ipv4().unwrap();
     let client_sockfd =
         unsafe { errno_result(libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0)).unwrap() };
 
@@ -205,7 +216,7 @@ fn test_accept_connect() {
             assert_eq!(peeraddr.sin_len as usize, size_of::<libc::sockaddr_in>());
         }
 
-        let flags = unsafe { errno_result(libc::fcntl(peerfd, libc::F_GETFL, 0)).unwrap() };
+        let flags = unsafe { errno_result(libc::fcntl(peerfd, libc::F_GETFL)).unwrap() };
 
         // Ensure that peer socket is blocking.
         assert_eq!(flags & libc::O_NONBLOCK, 0);
@@ -238,7 +249,7 @@ fn test_accept_connect() {
 /// of the `accept` function is null but the `address_len` pointer is valid.
 /// The `accept` should succeed and the `address_len` should be left unchanged.
 fn test_accept_addr_nullptr() {
-    let (server_sockfd, addr) = net::make_listener_ipv4().unwrap();
+    let (server_sockfd, addr) = net::make_tcp_listener_ipv4().unwrap();
     let client_sockfd =
         unsafe { errno_result(libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0)).unwrap() };
 
@@ -277,40 +288,34 @@ fn test_connect_error() {
 /// Test that invoking `connect` on an already connected client
 /// TCP socket returns EISCONN.
 fn test_connect_connected() {
-    let (server_sockfd1, addr1) = net::make_listener_ipv4().unwrap();
-    let (_, addr2) = net::make_listener_ipv4().unwrap();
+    let (server_sockfd1, addr1) = net::make_tcp_listener_ipv4().unwrap();
+    let (_, addr2) = net::make_tcp_listener_ipv4().unwrap();
     let client_sockfd =
         unsafe { errno_result(libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0)).unwrap() };
 
     net::connect_ipv4(client_sockfd, addr1).unwrap();
     net::accept_ipv4(server_sockfd1).unwrap();
 
-    let err = net::connect_ipv4(client_sockfd, addr2).unwrap_err();
-    // The standard library doesn't provide an error kind for EISCONN;
-    // we thus cannot assert the correct error kind.
-    assert_eq!(err.raw_os_error(), Some(libc::EISCONN));
+    assert_os_err!(net::connect_ipv4(client_sockfd, addr2).unwrap_err(), libc::EISCONN);
 }
 
 /// Test that invoking `connect` on an already listening server
 /// TCP socket returns EOPNOTSUPP on non-Linux-like targets and
 /// EISCONN on Linux-like targets.
 fn test_connect_listening() {
-    let (_, addr1) = net::make_listener_ipv4().unwrap();
-    let (server_sockfd2, _) = net::make_listener_ipv4().unwrap();
+    let (_, addr1) = net::make_tcp_listener_ipv4().unwrap();
+    let (server_sockfd2, _) = net::make_tcp_listener_ipv4().unwrap();
 
     let err = net::connect_ipv4(server_sockfd2, addr1).unwrap_err();
 
     if cfg!(any(target_os = "linux", target_os = "android")) {
         // Linux-like targets return EISCONN when attempting to invoke
         // `connect` on an already listening socket.
-
-        // The standard library doesn't provide an error kind for EISCONN;
-        // we thus cannot assert the correct error kind.
-        assert_eq!(err.raw_os_error(), Some(libc::EISCONN));
+        assert_os_err!(err, libc::EISCONN);
     } else {
         // POSIX specifies EOPNOTSUPP when attempting to invoke
         // `connect` on an already listening socket.
-        assert_eq!(err.raw_os_error(), Some(libc::EOPNOTSUPP));
+        assert_os_err!(err, libc::EOPNOTSUPP);
     }
 }
 
@@ -319,13 +324,17 @@ fn test_connect_listening() {
 /// We especially want to test that the peeking doesn't remove the bytes from
 /// the queue.
 fn test_send_peek_recv() {
-    let (server_sockfd, addr) = net::make_listener_ipv4().unwrap();
+    let (server_sockfd, addr) = net::make_tcp_listener_ipv4().unwrap();
     let client_sockfd =
         unsafe { errno_result(libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0)).unwrap() };
 
     // Spawn the server thread.
     let server_thread = thread::spawn(move || {
         let (peerfd, _) = net::accept_ipv4(server_sockfd).unwrap();
+
+        // Yield back to the main thread to ensure that the client
+        // is blocked with receiving until the server sent some data.
+        yield_now();
 
         // Write the bytes into the stream.
         unsafe {
@@ -379,7 +388,7 @@ fn test_send_peek_recv() {
 /// We want to test this because `write` and `read` should be the same as
 /// `send` and `recv` with zero flags.
 fn test_write_read() {
-    let (server_sockfd, addr) = net::make_listener_ipv4().unwrap();
+    let (server_sockfd, addr) = net::make_tcp_listener_ipv4().unwrap();
     let client_sockfd =
         unsafe { errno_result(libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0)).unwrap() };
 
@@ -405,7 +414,7 @@ fn test_write_read() {
 /// Since TCP is a connection-mode protocol the `address` and `address_len`
 /// pointers should be left unchanged.
 fn test_recvfrom() {
-    let (server_sockfd, addr) = net::make_listener_ipv4().unwrap();
+    let (server_sockfd, addr) = net::make_tcp_listener_ipv4().unwrap();
     let client_sockfd =
         unsafe { errno_result(libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0)).unwrap() };
 
@@ -467,7 +476,7 @@ fn test_recvfrom() {
 /// a problem since TCP is a connection-mode protocol and thus the
 /// destination address should be ignored.
 fn test_sendto() {
-    let (server_sockfd, addr) = net::make_listener_ipv4().unwrap();
+    let (server_sockfd, addr) = net::make_tcp_listener_ipv4().unwrap();
     let client_sockfd =
         unsafe { errno_result(libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0)).unwrap() };
 
@@ -591,7 +600,7 @@ fn test_sendto() {
 
 /// Test vectored reads with multiple buffers on a connected socket.
 fn test_readv() {
-    let (server_sockfd, addr) = net::make_listener_ipv4().unwrap();
+    let (server_sockfd, addr) = net::make_tcp_listener_ipv4().unwrap();
     let client_sockfd =
         unsafe { errno_result(libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0)).unwrap() };
 
@@ -626,24 +635,42 @@ fn test_readv() {
 
 /// Test vectored writes with multiple buffers on a connected socket.
 fn test_writev() {
-    let (server_sockfd, addr) = net::make_listener_ipv4().unwrap();
+    let (server_sockfd, addr) = net::make_tcp_listener_ipv4().unwrap();
     let client_sockfd =
         unsafe { errno_result(libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0)).unwrap() };
 
     net::connect_ipv4(client_sockfd, addr).unwrap();
     let (peerfd, _) = net::accept_ipv4(server_sockfd).unwrap();
 
-    let mut write_buffer = TEST_BYTES.to_owned();
-    let (buffer1, buffer2) = write_buffer.split_at_mut(3);
+    let (buffer1, buffer2) = TEST_BYTES.split_at(3);
+
+    // A vectored write where the `iov` array is a nullptr and the `iovcnt` is zero
+    // should be a NOP and write zero bytes.
+    let res = unsafe { errno_result(libc::writev(client_sockfd, ptr::null(), 0 as libc::c_int)) };
+    if !cfg!(miri) && cfg!(target_os = "macos") {
+        // On native macOS it actually fails with EINVAL. Since this is not documented,
+        // we don't reflect this behavior in the shim.
+        let err = res.unwrap_err();
+        assert_os_err!(err, libc::EINVAL);
+    } else {
+        let num = res.unwrap();
+        assert_eq!(num, 0);
+    }
+
+    // A vectored write where the `iov` array is a nullptr but the `iovcnt` is non-zero
+    // should fail with EFAULT.
+    unsafe {
+        errno_check_err!(libc::writev(client_sockfd, ptr::null(), 10 as libc::c_int), libc::EFAULT)
+    }
 
     let iov = [
         libc::iovec { iov_base: ptr::null_mut::<libc::c_void>(), iov_len: 0 as libc::size_t },
         libc::iovec {
-            iov_base: buffer1.as_mut_ptr().cast::<libc::c_void>(),
+            iov_base: buffer1.as_ptr().cast::<libc::c_void>().cast_mut(),
             iov_len: buffer1.len() as libc::size_t,
         },
         libc::iovec {
-            iov_base: buffer2.as_mut_ptr().cast::<libc::c_void>(),
+            iov_base: buffer2.as_ptr().cast::<libc::c_void>().cast_mut(),
             iov_len: buffer2.len() as libc::size_t,
         },
     ];
@@ -660,9 +687,86 @@ fn test_writev() {
     assert_eq!(&buffer, TEST_BYTES);
 }
 
+/// Test sending vectored data using `sendmsg`.
+fn test_sendmsg_vectored() {
+    let (server_sockfd, addr) = net::make_tcp_listener_ipv4().unwrap();
+    let client_sockfd =
+        unsafe { errno_result(libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0)).unwrap() };
+
+    net::connect_ipv4(client_sockfd, addr).unwrap();
+    let (peerfd, _) = net::accept_ipv4(server_sockfd).unwrap();
+
+    let (buffer1, buffer2) = TEST_BYTES.split_at(3);
+
+    // A vectored write where the `msg_iov` array is a nullptr and the `msg_iovlen` is zero
+    // should be a NOP and write zero bytes.
+    let message = libc::msghdr {
+        msg_iov: ptr::null_mut(),
+        msg_iovlen: 0,
+        // List all the fields Miri handles so we know we did not miss any.
+        msg_name: ptr::null_mut(),
+        msg_namelen: 0,
+        msg_control: ptr::null_mut(),
+        msg_controllen: 0,
+        msg_flags: 0,
+    };
+    let res = unsafe {
+        errno_result(libc::sendmsg(client_sockfd, &message, /* flags */ 0))
+    };
+    if !cfg!(miri) && cfg!(target_os = "macos") {
+        // macOS fails with EMSGSIZE in this case. We don't reflect this behavior
+        // in the shim.
+        let err = res.unwrap_err();
+        assert_os_err!(err, libc::EMSGSIZE);
+    } else {
+        let num = res.unwrap();
+        assert_eq!(num, 0);
+    }
+
+    // A vectored write where the `iov` array is a nullptr but the `iovcnt` is non-zero
+    // should fail with EFAULT.
+    let message =
+        libc::msghdr { msg_iov: ptr::null_mut(), msg_iovlen: 10, ..unsafe { std::mem::zeroed() } };
+    unsafe {
+        errno_check_err!(libc::sendmsg(client_sockfd, &message, /* flags */ 0), libc::EFAULT);
+    }
+
+    let iov = [
+        libc::iovec { iov_base: ptr::null_mut::<libc::c_void>(), iov_len: 0 as libc::size_t },
+        libc::iovec {
+            iov_base: buffer1.as_ptr().cast::<libc::c_void>().cast_mut(),
+            iov_len: buffer1.len() as libc::size_t,
+        },
+        libc::iovec {
+            iov_base: buffer2.as_ptr().cast::<libc::c_void>().cast_mut(),
+            iov_len: buffer2.len() as libc::size_t,
+        },
+    ];
+
+    let message = libc::msghdr {
+        msg_iov: iov.as_ptr().cast_mut(),
+        // On some platforms `msg_iovlen` is `libc::c_int` (BSDs, Solarish), while on others
+        // it's a `libc::size_t` (Linux). We thus implicitly convert this `usize` into the
+        // appropriate type for the current target.
+        msg_iovlen: iov.len().try_into().unwrap(),
+        ..unsafe { std::mem::zeroed() }
+    };
+    let num = unsafe {
+        errno_result(libc::sendmsg(client_sockfd, &message, /* flags */ 0)).unwrap()
+    };
+    assert_eq!(num as usize, TEST_BYTES.len());
+
+    unsafe { errno_check(libc::close(client_sockfd)) }
+
+    let buffer = libc_utils::read_to_end(peerfd).unwrap();
+    // The vectored write should write the entire buffer because we don't have
+    // short writes on sockets.
+    assert_eq!(*buffer, *TEST_BYTES);
+}
+
 /// Test the `getsockname` syscall on a connected IPv4 socket.
 fn test_getsockname_ipv4_connect() {
-    let (server_sockfd, addr) = net::make_listener_ipv4().unwrap();
+    let (server_sockfd, addr) = net::make_tcp_listener_ipv4().unwrap();
     let client_sockfd =
         unsafe { errno_result(libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0)).unwrap() };
 
@@ -688,7 +792,7 @@ fn test_getsockname_ipv4_connect() {
 /// For a connected socket, the `getpeername` syscall should
 /// return the same address as the socket was connected to.
 fn test_getpeername_ipv4() {
-    let (server_sockfd, addr) = net::make_listener_ipv4().unwrap();
+    let (server_sockfd, addr) = net::make_tcp_listener_ipv4().unwrap();
     let client_sockfd =
         unsafe { errno_result(libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0)).unwrap() };
 
@@ -715,7 +819,7 @@ fn test_getpeername_ipv4() {
 /// For a connected socket, the `getpeername` syscall should
 /// return the same address as the socket was connected to.
 fn test_getpeername_ipv6() {
-    let (server_sockfd, addr) = net::make_listener_ipv6().unwrap();
+    let (server_sockfd, addr) = net::make_tcp_listener_ipv6().unwrap();
     let client_sockfd =
         unsafe { errno_result(libc::socket(libc::AF_INET6, libc::SOCK_STREAM, 0)).unwrap() };
 
@@ -742,7 +846,7 @@ fn test_getpeername_ipv6() {
 
 /// Test shutting down TCP streams.
 fn test_shutdown() {
-    let (server_sockfd, addr) = net::make_listener_ipv4().unwrap();
+    let (server_sockfd, addr) = net::make_tcp_listener_ipv4().unwrap();
     let client_sockfd =
         unsafe { errno_result(libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0)).unwrap() };
 
@@ -758,7 +862,7 @@ fn test_shutdown() {
     unsafe {
         libc::shutdown(client_sockfd, libc::SHUT_RDWR);
         let err = errno_result(libc::write(client_sockfd, [0u8].as_ptr().cast(), 1)).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::BrokenPipe);
+        assert_os_err!(err, libc::EPIPE);
         let bytes_read =
             errno_result(libc::read(client_sockfd, byte.as_mut_ptr().cast(), 1)).unwrap();
         assert_eq!(bytes_read, 0);
@@ -768,7 +872,7 @@ fn test_shutdown() {
     unsafe {
         let err =
             errno_result(libc::write(client_dup_sockfd, [0u8].as_ptr().cast(), 1)).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::BrokenPipe);
+        assert_os_err!(err, libc::EPIPE);
         let bytes_read =
             errno_result(libc::read(client_dup_sockfd, byte.as_mut_ptr().cast(), 1)).unwrap();
         assert_eq!(bytes_read, 0);
@@ -779,7 +883,7 @@ fn test_shutdown() {
         let client_dup2_sockfd = libc::dup(client_sockfd);
         let err =
             errno_result(libc::write(client_dup2_sockfd, [0u8].as_ptr().cast(), 1)).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::BrokenPipe);
+        assert_os_err!(err, libc::EPIPE);
         let bytes_read =
             errno_result(libc::read(client_dup2_sockfd, byte.as_mut_ptr().cast(), 1)).unwrap();
         assert_eq!(bytes_read, 0);
@@ -791,7 +895,7 @@ fn test_shutdown() {
 /// Test that a socket is still readable after the write end has
 /// been closed.
 fn test_shutdown_readable_after_write_close() {
-    let (server_sockfd, addr) = net::make_listener_ipv4().unwrap();
+    let (server_sockfd, addr) = net::make_tcp_listener_ipv4().unwrap();
     let client_sockfd =
         unsafe { errno_result(libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0)).unwrap() };
 
@@ -819,7 +923,7 @@ fn test_shutdown_readable_after_write_close() {
 /// Test that a socket is still writable after the read end has
 /// been closed.
 fn test_shutdown_writable_after_read_close() {
-    let (server_sockfd, addr) = net::make_listener_ipv4().unwrap();
+    let (server_sockfd, addr) = net::make_tcp_listener_ipv4().unwrap();
     let client_sockfd =
         unsafe { errno_result(libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0)).unwrap() };
 
@@ -842,7 +946,7 @@ fn test_shutdown_writable_after_read_close() {
 /// Also test that writes don't block indefinitely when we
 /// have a nonzero timeout.
 fn test_sockopt_sndtimeo() {
-    let (server_sockfd, addr) = net::make_listener_ipv4().unwrap();
+    let (server_sockfd, addr) = net::make_tcp_listener_ipv4().unwrap();
     let client_sockfd =
         unsafe { errno_result(libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0)).unwrap() };
 
@@ -893,7 +997,7 @@ fn test_sockopt_sndtimeo() {
 /// Also test that reads don't block indefinitely when we
 /// have a nonzero timeout.
 fn test_sockopt_rcvtimeo() {
-    let (server_sockfd, addr) = net::make_listener_ipv4().unwrap();
+    let (server_sockfd, addr) = net::make_tcp_listener_ipv4().unwrap();
     let client_sockfd =
         unsafe { errno_result(libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0)).unwrap() };
 
@@ -925,14 +1029,14 @@ fn test_sockopt_rcvtimeo() {
         errno_result(libc::read(client_sockfd, buffer.as_mut_ptr().cast(), buffer.len()))
             .unwrap_err()
     };
-    assert_eq!(err.kind(), ErrorKind::WouldBlock);
+    assert_os_err!(err, libc::EWOULDBLOCK);
     // Ensure that we blocked for at least 40 milliseconds.
     assert!(before.elapsed() >= Duration::from_millis(40))
 }
 
 /// Test setting and reading the SO_REUSEADDR socket option.
 fn test_sockopt_reuseaddr() {
-    let (server_sockfd, addr) = net::make_listener_ipv4().unwrap();
+    let (server_sockfd, addr) = net::make_tcp_listener_ipv4().unwrap();
     let client_sockfd =
         unsafe { errno_result(libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0)).unwrap() };
 
@@ -954,6 +1058,105 @@ fn test_sockopt_reuseaddr() {
     assert_eq!(reuseaddr, 0);
 }
 
+/// Test setting and reading the TCP_KEEPIDLE socket option.
+/// Ensure that the TCP_KEEPINTVL and TCP_KEEPCNT options aren't
+/// affected when changing TCP_KEEPIDLE.
+fn test_sockopt_keepidle() {
+    let (server_sockfd, addr) = net::make_tcp_listener_ipv4().unwrap();
+    let client_sockfd =
+        unsafe { errno_result(libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0)).unwrap() };
+
+    net::connect_ipv4(client_sockfd, addr).unwrap();
+    let (_peerfd, _) = net::accept_ipv4(server_sockfd).unwrap();
+
+    // Set TCP_KEEPINTVL and TCP_KEEPCNT options to some arbitrary values.
+    net::setsockopt(client_sockfd, libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 55 as libc::c_int)
+        .unwrap();
+    net::setsockopt(client_sockfd, libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 44 as libc::c_int)
+        .unwrap();
+
+    // Set and get the TCP_KEEPIDLE option, and ensure that TCP_KEEPINTVL and TCP_KEEPCNT are unchanged.
+    net::setsockopt(client_sockfd, libc::IPPROTO_TCP, TCP_KEEPIDLE, 33 as libc::c_int).unwrap();
+    let keepidle =
+        net::getsockopt::<libc::c_int>(client_sockfd, libc::IPPROTO_TCP, TCP_KEEPIDLE).unwrap();
+    assert_eq!(keepidle, 33);
+
+    let keepintvl =
+        net::getsockopt::<libc::c_int>(client_sockfd, libc::IPPROTO_TCP, libc::TCP_KEEPINTVL)
+            .unwrap();
+    assert_eq!(keepintvl, 55);
+    let keepcnt =
+        net::getsockopt::<libc::c_int>(client_sockfd, libc::IPPROTO_TCP, libc::TCP_KEEPCNT)
+            .unwrap();
+    assert_eq!(keepcnt, 44);
+}
+
+/// Test setting and reading the TCP_KEEPINTVL socket option.
+/// Ensure that the TCP_KEEPIDLE and TCP_KEEPCNT options aren't
+/// affected when changing TCP_KEEPINTVL.
+fn test_sockopt_keepintvl() {
+    let (server_sockfd, addr) = net::make_tcp_listener_ipv4().unwrap();
+    let client_sockfd =
+        unsafe { errno_result(libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0)).unwrap() };
+
+    net::connect_ipv4(client_sockfd, addr).unwrap();
+    let (_peerfd, _) = net::accept_ipv4(server_sockfd).unwrap();
+
+    // Set TCP_KEEPIDLE and TCP_KEEPCNT options to some arbitrary values.
+    net::setsockopt(client_sockfd, libc::IPPROTO_TCP, TCP_KEEPIDLE, 55 as libc::c_int).unwrap();
+    net::setsockopt(client_sockfd, libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 44 as libc::c_int)
+        .unwrap();
+
+    // Set and get the TCP_KEEPINTVL option, and ensure that TCP_KEEPIDLE and TCP_KEEPCNT are unchanged.
+    net::setsockopt(client_sockfd, libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 33 as libc::c_int)
+        .unwrap();
+    let keepintvl =
+        net::getsockopt::<libc::c_int>(client_sockfd, libc::IPPROTO_TCP, libc::TCP_KEEPINTVL)
+            .unwrap();
+    assert_eq!(keepintvl, 33);
+
+    let keepidle =
+        net::getsockopt::<libc::c_int>(client_sockfd, libc::IPPROTO_TCP, TCP_KEEPIDLE).unwrap();
+    assert_eq!(keepidle, 55);
+    let keepcnt =
+        net::getsockopt::<libc::c_int>(client_sockfd, libc::IPPROTO_TCP, libc::TCP_KEEPCNT)
+            .unwrap();
+    assert_eq!(keepcnt, 44);
+}
+
+/// Test setting and reading the TCP_KEEPCNT socket option.
+/// Ensure that the TCP_KEEPIDLE and TCP_KEEPINTVL options aren't
+/// affected when changing TCP_KEEPCNT.
+fn test_sockopt_keepcnt() {
+    let (server_sockfd, addr) = net::make_tcp_listener_ipv4().unwrap();
+    let client_sockfd =
+        unsafe { errno_result(libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0)).unwrap() };
+
+    net::connect_ipv4(client_sockfd, addr).unwrap();
+    let (_peerfd, _) = net::accept_ipv4(server_sockfd).unwrap();
+
+    // Set TCP_KEEPIDLE and TCP_KEEPINTVL options to some arbitrary values.
+    net::setsockopt(client_sockfd, libc::IPPROTO_TCP, TCP_KEEPIDLE, 55 as libc::c_int).unwrap();
+    net::setsockopt(client_sockfd, libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 44 as libc::c_int)
+        .unwrap();
+
+    // Set and get the TCP_KEEPCNT option, and ensure that TCP_KEEPIDLE and TCP_KEEPINTVL are unchanged.
+    net::setsockopt(client_sockfd, libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 33 as libc::c_int)
+        .unwrap();
+    let keepcnt =
+        net::getsockopt::<libc::c_int>(client_sockfd, libc::IPPROTO_TCP, libc::TCP_KEEPCNT)
+            .unwrap();
+    assert_eq!(keepcnt, 33);
+
+    let keepidle =
+        net::getsockopt::<libc::c_int>(client_sockfd, libc::IPPROTO_TCP, TCP_KEEPIDLE).unwrap();
+    assert_eq!(keepidle, 55);
+    let keepintvl =
+        net::getsockopt::<libc::c_int>(client_sockfd, libc::IPPROTO_TCP, libc::TCP_KEEPINTVL)
+            .unwrap();
+    assert_eq!(keepintvl, 44);
+}
+
 /// Test that a thread which is blocked on a socket gets unblocked once
 /// the operation is finished, even when the socket file _descriptor_ gets
 /// closed in the mean time.
@@ -964,7 +1167,7 @@ fn test_unblock_after_socket_close() {
         return;
     }
 
-    let (server_sockfd, addr) = net::make_listener_ipv4().unwrap();
+    let (server_sockfd, addr) = net::make_tcp_listener_ipv4().unwrap();
     let client_sockfd =
         unsafe { errno_result(libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0)).unwrap() };
 

@@ -15,20 +15,23 @@
 //! crate as a kind of pass. This should eventually be factored away.
 
 use std::cell::Cell;
+use std::collections::hash_map::Entry;
 use std::{assert_matches, debug_assert_matches, iter};
 
-use rustc_abi::{ExternAbi, Size};
+use rustc_abi::{ExternAbi, Integer, IntegerType, Signedness};
 use rustc_ast::Recovered;
 use rustc_attr_ir::find_attr;
-use rustc_data_structures::fx::{FxHashSet, FxIndexMap};
+use rustc_data_structures::fx::{FxHashMap, FxHashSet};
 use rustc_data_structures::thin_vec::{ThinVec, thin_vec};
 use rustc_errors::{
-    Applicability, Diag, DiagCtxtHandle, Diagnostic, E0228, ErrorGuaranteed, Level, StashKey,
+    Applicability, Diag, DiagCtxtHandle, Diagnostic, E0228, E0732, ErrorGuaranteed, Level,
+    StashKey, struct_span_code_err,
 };
-use rustc_hir::def::DefKind;
+use rustc_hir::def::{CtorKind, DefKind};
 use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_hir::intravisit::{InferKind, Visitor};
 use rustc_hir::{self as hir, GenericParamKind, HirId, Node, PreciseCapturingArgKind};
+use rustc_index::IndexVec;
 use rustc_infer::infer::{InferCtxt, SolverRegionConstraint, TyCtxtInferExt};
 use rustc_infer::traits::{DynCompatibilityViolation, ObligationCause};
 use rustc_lint_defs::builtin::REPR_C_ENUMS_LARGER_THAN_INT;
@@ -323,11 +326,21 @@ impl<'tcx> ItemCtxt<'tcx> {
         diag.emit_err()
     }
 
+    // The return value of this is not a normal binder. See docs on `check_test_binder_constraints`.
     #[instrument(level = "debug", skip(self), ret)]
-    pub(super) fn lower_test_binder_body(
+    pub(super) fn lower_test_binder_constraints(
         &self,
+        def_id: LocalDefId,
         body: &hir::TestBinderBody<'tcx>,
-    ) -> TestBinderBody<'tcx> {
+    ) -> ty::Binder<'tcx, TestBinderBody<'tcx>> {
+        let hir_id = self.tcx.local_def_id_to_hir_id(def_id);
+        let bound_vars = self.tcx.late_bound_vars(hir_id);
+        let body = self.lower_test_binder_body(body);
+        ty::Binder::bind_with_vars(body, bound_vars)
+    }
+
+    #[instrument(level = "debug", skip(self), ret)]
+    fn lower_test_binder_body(&self, body: &hir::TestBinderBody<'tcx>) -> TestBinderBody<'tcx> {
         let hir::TestBinderBody { span, items: hir_items } = body;
         let mut items: Vec<TestBinderItem<'_>> = vec![];
         for hir_item in *hir_items {
@@ -371,20 +384,25 @@ impl<'tcx> ItemCtxt<'tcx> {
         &self,
         forall: &hir::TestBinderForall<'tcx>,
     ) -> TestBinderForall<'tcx> {
-        let bound_vars = self.tcx.late_bound_vars(forall.hir_id);
-        let value = self.lower_test_binder_body(forall.body);
+        let params = forall.generics.params.iter().map(|p| p.span).collect();
+        let body = self.lower_test_binder_body(forall.body);
         let mut type_outlives = vec![];
         let mut region_outlives = vec![];
         for predicate in forall.generics.predicates {
             self.lower_test_binder_assumptions(predicate, &mut type_outlives, &mut region_outlives);
         }
-        let body =
-            crate::check::wfcheck::WithWhereClauses { value, type_outlives, region_outlives };
-        let binder = ty::Binder::bind_with_vars(body, bound_vars);
         let assert_on_exit = forall
             .assert_on_exit
             .map(|assert_on_exit| self.lower_test_binder_constraint(assert_on_exit));
-        TestBinderForall { span: forall.span, binder, assert_on_exit }
+        TestBinderForall {
+            span: forall.span,
+            universe: None,
+            params,
+            type_outlives,
+            region_outlives,
+            body,
+            assert_on_exit,
+        }
     }
 
     #[instrument(level = "debug", skip(self), ret)]
@@ -392,10 +410,9 @@ impl<'tcx> ItemCtxt<'tcx> {
         &self,
         exists: &hir::TestBinderExists<'tcx>,
     ) -> TestBinderExists<'tcx> {
-        let bound_vars = self.tcx.late_bound_vars(exists.hir_id);
+        let params = exists.params.iter().map(|p| p.span).collect();
         let body = self.lower_test_binder_body(exists.body);
-        let binder = ty::Binder::bind_with_vars(body, bound_vars);
-        TestBinderExists { span: exists.span, binder }
+        TestBinderExists { span: exists.span, params, body }
     }
 
     fn lower_test_binder_assumptions(
@@ -469,9 +486,10 @@ impl<'tcx> ItemCtxt<'tcx> {
                 let span = lhs.ident.span.to(rhs.ident.span);
                 let lhs = self.lowerer().lower_lifetime(lhs, RegionInferReason::RegionPredicate);
                 let rhs = self.lowerer().lower_lifetime(rhs, RegionInferReason::RegionPredicate);
-                SolverRegionConstraint::new_leaf(LeafRegionConstraint::RegionOutlives(
-                    lhs, rhs, span,
-                ))
+                SolverRegionConstraint::new_leaf(
+                    LeafRegionConstraint::RegionOutlives(lhs, rhs),
+                    span,
+                )
             }
             hir::TestBinderConstraint::PlaceholderOutlives { lhs, rhs } => {
                 let span = lhs.span.to(rhs.ident.span);
@@ -480,24 +498,30 @@ impl<'tcx> ItemCtxt<'tcx> {
                 // note that we cannot check that lhs is a placeholder at this moment, as at this
                 // point it is a bound variable that is not yet instantiated with a placeholder.
                 // instead, we check it when we emit the region constraint.
-                SolverRegionConstraint::new_leaf(LeafRegionConstraint::PlaceholderTyOutlives(
-                    lhs, rhs, span,
-                ))
+                SolverRegionConstraint::new_leaf(
+                    LeafRegionConstraint::PlaceholderTyOutlives(lhs, rhs),
+                    span,
+                )
             }
             hir::TestBinderConstraint::AliasOutlives {
                 bound_type_constraint:
                     hir::TestBinderBoundTypeConstraint { span, hir_id, params: _, lhs, rhs },
             } => {
                 let bound_vars = self.tcx.late_bound_vars(*hir_id);
-                let &ty::Alias(_, lhs) = self.lower_ty(lhs).kind() else {
+                let ty::Alias(_, lhs) = self.lower_ty(lhs).kind() else {
                     self.dcx().span_err(lhs.span, "bound type test binder constraint must be alias (it's a AliasTyOutlivesViaEnv)");
                     return SolverRegionConstraint::new_true();
                 };
                 let rhs = self.lowerer().lower_lifetime(rhs, RegionInferReason::RegionPredicate);
-                SolverRegionConstraint::new_leaf(LeafRegionConstraint::AliasTyOutlivesViaEnv(
-                    ty::Binder::bind_with_vars((lhs, rhs), bound_vars),
+                SolverRegionConstraint::new_leaf(
+                    LeafRegionConstraint::AliasTyOutlivesViaEnv(
+                        self.tcx().anonymize_bound_vars(ty::Binder::bind_with_vars(
+                            (lhs, rhs),
+                            bound_vars,
+                        )),
+                    ),
                     *span,
-                ))
+                )
             }
         }
     }
@@ -844,7 +868,7 @@ pub(super) fn check_enum_variant_types(tcx: TyCtxt<'_>, def_id: LocalDefId) {
     let initial = repr_type.initial_discriminant(tcx);
     let mut prev_discr = None::<Discr<'_>>;
     // Some of the logic below relies on `i128` being able to hold all c_int and c_uint values.
-    assert!(tcx.sess.target.c_int_width < 128);
+    assert!(tcx.sess.target.c_int.size().bits() < 128);
     let mut min_discr = i128::MAX;
     let mut max_discr = i128::MIN;
 
@@ -857,21 +881,20 @@ pub(super) fn check_enum_variant_types(tcx: TyCtxt<'_>, def_id: LocalDefId) {
             Some(discr)
         } else {
             let span = tcx.def_span(variant.def_id);
-            tcx.dcx().emit_err(diagnostics::EnumDiscriminantOverflowed {
+            tcx.dcx().emit_fatal(diagnostics::EnumDiscriminantOverflowed {
                 span,
                 discr: prev_discr.unwrap().to_string(),
                 item_name: tcx.item_ident(variant.def_id),
                 wrapped_discr: wrapped_discr.to_string(),
             });
-            None
         }
         .unwrap_or(wrapped_discr);
 
-        if def.repr().c() {
-            let c_int = Size::from_bits(tcx.sess.target.c_int_width);
+        if def.repr().c() && def.repr().int.is_none() {
+            let c_int = tcx.sess.target.c_int.size();
             let c_uint_max = i128::try_from(c_int.unsigned_int_max()).unwrap();
             // c_int is a signed type, so get a proper signed version of the discriminant
-            let discr_size = cur_discr.ty.int_size_and_signed(tcx).0;
+            let discr_size = cur_discr.ty.int_size_and_signedness(tcx).0;
             let discr_val = discr_size.sign_extend(cur_discr.val);
             min_discr = min_discr.min(discr_val);
             max_discr = max_discr.max(discr_val);
@@ -912,97 +935,6 @@ pub(super) fn check_enum_variant_types(tcx: TyCtxt<'_>, def_id: LocalDefId) {
     }
 }
 
-#[derive(Clone, Copy)]
-struct NestedSpan {
-    span: Span,
-    nested_field_span: Span,
-}
-
-impl NestedSpan {
-    fn to_field_already_declared_nested_help(&self) -> diagnostics::FieldAlreadyDeclaredNestedHelp {
-        diagnostics::FieldAlreadyDeclaredNestedHelp { span: self.span }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum FieldDeclSpan {
-    NotNested(Span),
-    Nested(NestedSpan),
-}
-
-impl From<Span> for FieldDeclSpan {
-    fn from(span: Span) -> Self {
-        Self::NotNested(span)
-    }
-}
-
-impl From<NestedSpan> for FieldDeclSpan {
-    fn from(span: NestedSpan) -> Self {
-        Self::Nested(span)
-    }
-}
-
-struct FieldUniquenessCheckContext<'tcx> {
-    tcx: TyCtxt<'tcx>,
-    seen_fields: FxIndexMap<Ident, FieldDeclSpan>,
-}
-
-impl<'tcx> FieldUniquenessCheckContext<'tcx> {
-    fn new(tcx: TyCtxt<'tcx>) -> Self {
-        Self { tcx, seen_fields: FxIndexMap::default() }
-    }
-
-    /// Check if a given field `ident` declared at `field_decl` has been declared elsewhere before.
-    fn check_field_decl(&mut self, field_name: Ident, field_decl: FieldDeclSpan) {
-        use FieldDeclSpan::*;
-        let field_name = field_name.normalize_to_macros_2_0();
-        match (field_decl, self.seen_fields.get(&field_name).copied()) {
-            (NotNested(span), Some(NotNested(prev_span))) => {
-                self.tcx.dcx().emit_err(diagnostics::FieldAlreadyDeclared::NotNested {
-                    field_name,
-                    span,
-                    prev_span,
-                });
-            }
-            (NotNested(span), Some(Nested(prev))) => {
-                self.tcx.dcx().emit_err(diagnostics::FieldAlreadyDeclared::PreviousNested {
-                    field_name,
-                    span,
-                    prev_span: prev.span,
-                    prev_nested_field_span: prev.nested_field_span,
-                    prev_help: prev.to_field_already_declared_nested_help(),
-                });
-            }
-            (
-                Nested(current @ NestedSpan { span, nested_field_span, .. }),
-                Some(NotNested(prev_span)),
-            ) => {
-                self.tcx.dcx().emit_err(diagnostics::FieldAlreadyDeclared::CurrentNested {
-                    field_name,
-                    span,
-                    nested_field_span,
-                    help: current.to_field_already_declared_nested_help(),
-                    prev_span,
-                });
-            }
-            (Nested(current @ NestedSpan { span, nested_field_span }), Some(Nested(prev))) => {
-                self.tcx.dcx().emit_err(diagnostics::FieldAlreadyDeclared::BothNested {
-                    field_name,
-                    span,
-                    nested_field_span,
-                    help: current.to_field_already_declared_nested_help(),
-                    prev_span: prev.span,
-                    prev_nested_field_span: prev.nested_field_span,
-                    prev_help: prev.to_field_already_declared_nested_help(),
-                });
-            }
-            (field_decl, None) => {
-                self.seen_fields.insert(field_name, field_decl);
-            }
-        }
-    }
-}
-
 fn lower_variant<'tcx>(
     tcx: TyCtxt<'tcx>,
     variant_did: Option<LocalDefId>,
@@ -1012,12 +944,24 @@ fn lower_variant<'tcx>(
     adt_kind: ty::AdtKind,
     parent_did: LocalDefId,
 ) -> ty::VariantDef {
-    let mut field_uniqueness_check_ctx = FieldUniquenessCheckContext::new(tcx);
+    let mut seen_fields = FxHashMap::default();
     let fields = def
         .fields()
         .iter()
         .inspect(|field| {
-            field_uniqueness_check_ctx.check_field_decl(field.ident, field.span.into());
+            let field_name = field.ident.normalize_to_macros_2_0();
+            match seen_fields.entry(field_name) {
+                Entry::Occupied(previous) => {
+                    tcx.dcx().emit_err(diagnostics::FieldAlreadyDeclared {
+                        field_name,
+                        span: field.span,
+                        prev_span: *previous.get(),
+                    });
+                }
+                Entry::Vacant(vacant) => {
+                    vacant.insert(field.span);
+                }
+            }
         })
         .map(|f| ty::FieldDef {
             did: f.def_id.to_def_id(),
@@ -1058,11 +1002,11 @@ fn adt_def(tcx: TyCtxt<'_>, def_id: LocalDefId) -> ty::AdtDef<'_> {
         bug!("expected ADT to be an item");
     };
 
-    let repr = tcx.repr_options_of_def(def_id);
+    let mut repr = tcx.repr_options_of_def(def_id);
     let (kind, variants) = match &item.kind {
         ItemKind::Enum(_, _, def) => {
             let mut distance_from_explicit = 0;
-            let variants = def
+            let variants: IndexVec<_, _> = def
                 .variants
                 .iter()
                 .map(|v| {
@@ -1085,6 +1029,51 @@ fn adt_def(tcx: TyCtxt<'_>, def_id: LocalDefId) -> ty::AdtDef<'_> {
                     )
                 })
                 .collect();
+
+            if repr.int.is_none() {
+                let is_unit =
+                    |var: &ty::VariantDef| matches!(var.ctor_kind(), Some(CtorKind::Const));
+                let get_disr = |var: &ty::VariantDef| match var.discr {
+                    ty::VariantDiscr::Explicit(disr) => Some(disr),
+                    ty::VariantDiscr::Relative(_) => None,
+                };
+
+                let non_unit = variants.iter().find(|var| !is_unit(var));
+                let disr_unit =
+                    variants.iter().filter(|var| is_unit(var)).find_map(|var| get_disr(var));
+                let disr_non_unit =
+                    variants.iter().filter(|var| !is_unit(var)).find_map(|var| get_disr(var));
+
+                if disr_non_unit.is_some() || (disr_unit.is_some() && non_unit.is_some()) {
+                    let mut err = struct_span_code_err!(
+                        tcx.dcx(),
+                        tcx.def_span(def_id),
+                        E0732,
+                        "`#[repr(inttype)]` must be specified for enums with explicit discriminants and non-unit variants"
+                    );
+                    if let Some(disr_non_unit) = disr_non_unit {
+                        err.span_label(
+                            tcx.def_span(disr_non_unit),
+                            "explicit discriminant on non-unit variant specified here",
+                        );
+                    } else {
+                        err.span_label(
+                            tcx.def_span(disr_unit.unwrap()),
+                            "explicit discriminant specified here",
+                        );
+                        err.span_label(
+                            tcx.def_span(non_unit.unwrap().def_id),
+                            "non-unit discriminant declared here",
+                        );
+                    }
+                    err.emit();
+                    // Pick a permissive type (i128 allows everything but positive integers larger than i128::MAX)
+                    // so the rest of the compiler can usually just keep going.
+                    // (Ideally we'd taint this ADT so we didn't have to pick a type here and
+                    // we'd 100% avoid invalid follow-up errors, but that would be a rather big refactor.)
+                    repr.int = Some(IntegerType::Fixed(Integer::I128, Signedness::Signed));
+                }
+            }
 
             (AdtKind::Enum, variants)
         }
@@ -1475,7 +1464,7 @@ pub fn suggest_impl_trait<'tcx>(
          item_ty: Ty<'tcx>| {
             let trait_name = tcx.item_name(trait_def_id);
             let args_tuple = args.type_at(1);
-            let ty::Tuple(types) = *args_tuple.kind() else {
+            let ty::Tuple(types) = args_tuple.kind() else {
                 return None;
             };
             let types = types.make_suggestable(tcx, false, None)?;

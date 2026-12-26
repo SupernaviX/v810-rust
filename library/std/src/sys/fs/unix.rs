@@ -45,18 +45,19 @@ use crate::ffi::{CStr, OsStr, OsString};
 use crate::fmt::{self, Write as _};
 use crate::fs::TryLockError;
 use crate::io::{self, BorrowedCursor, Error, IoSlice, IoSliceMut, SeekFrom};
-use crate::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd};
-#[cfg(not(target_os = "wasi"))]
+use crate::os::fd::{self, AsRawFd, BorrowedFd, FromRawFd, RawFd};
+#[cfg(not(any(target_os = "wasi", target_os = "web")))]
 pub use crate::os::unix::fs::dirs::{ExtraHomeDirs, ExtraMediaDirs};
 #[cfg(target_family = "unix")]
 use crate::os::unix::prelude::*;
 #[cfg(target_os = "wasi")]
 use crate::os::wasi::prelude::*;
+#[cfg(target_os = "web")]
+use crate::os::web::prelude::*;
 use crate::path::{Path, PathBuf};
 use crate::sync::Arc;
 use crate::sys::fd::FileDesc;
-pub use crate::sys::fs::common::exists;
-#[cfg(target_os = "wasi")]
+#[cfg(any(target_os = "wasi", target_os = "web"))]
 pub use crate::sys::fs::common::{ExtraHomeDirs, ExtraMediaDirs};
 use crate::sys::helpers::run_path_with_cstr;
 use crate::sys::time::SystemTime;
@@ -428,6 +429,8 @@ pub struct OpenOptions {
     truncate: bool,
     create: bool,
     create_new: bool,
+    pub(super) nofollow: bool,
+    nonblocking: bool,
     // system-specific
     custom_flags: i32,
     mode: mode_t,
@@ -563,6 +566,7 @@ impl FileAttr {
     target_os = "qnx",
     target_os = "aix",
     target_os = "wasi",
+    target_os = "web",
     target_os = "l4re"
 )))]
 impl FileAttr {
@@ -689,7 +693,13 @@ impl FileAttr {
     }
 }
 
-#[cfg(any(target_os = "nto", target_os = "qnx", target_os = "wasi", target_os = "l4re"))]
+#[cfg(any(
+    target_os = "nto",
+    target_os = "qnx",
+    target_os = "wasi",
+    target_os = "web",
+    target_os = "l4re"
+))]
 impl FileAttr {
     pub fn modified(&self) -> io::Result<SystemTime> {
         SystemTime::new(self.stat.st_mtim.tv_sec, self.stat.st_mtim.tv_nsec.into())
@@ -726,7 +736,7 @@ impl FilePermissions {
             self.mode |= 0o222;
         }
     }
-    #[cfg(not(target_os = "wasi"))]
+    #[cfg(not(any(target_os = "wasi", target_os = "web")))]
     pub fn mode(&self) -> u32 {
         self.mode as u32
     }
@@ -811,7 +821,7 @@ impl ReadDir {
                 // Make this FD into a directory handle. We don't actually drop it,
                 // so having an `OwnedFd` is fine.
                 let dir_handle =
-                    mem::ManuallyDrop::new(dir::Dir(unsafe { OwnedFd::from_raw_fd(fd) }));
+                    mem::ManuallyDrop::new(dir::Dir(unsafe { fd::OwnedFd::from_raw_fd(fd) }));
                 // We don't want to expose `fd` or even the underlying file description
                 // as the directory stream has state attached to it. So we open a completely
                 // new file description based on this one.
@@ -1066,7 +1076,7 @@ impl DirEntry {
                 // Make this FD into a directory handle. We don't actually drop it,
                 // so having an `OwnedFd` is fine.
                 let dir_handle =
-                    mem::ManuallyDrop::new(dir::Dir(unsafe { OwnedFd::from_raw_fd(fd) }));
+                    mem::ManuallyDrop::new(dir::Dir(unsafe { fd::OwnedFd::from_raw_fd(fd) }));
 
                 dir_handle.metadata_c(&self.name, /* symlink_nofollow */ true)
             }
@@ -1122,6 +1132,8 @@ impl OpenOptions {
             truncate: false,
             create: false,
             create_new: false,
+            nofollow: false,
+            nonblocking: false,
             // system-specific
             custom_flags: 0,
             mode: 0o666,
@@ -1146,11 +1158,17 @@ impl OpenOptions {
     pub fn create_new(&mut self, create_new: bool) {
         self.create_new = create_new;
     }
-
+    pub fn nofollow(&mut self, nofollow: bool) {
+        self.nofollow = nofollow;
+    }
+    #[cfg(not(any(target_os = "wasi", target_os = "web")))]
+    pub fn nonblocking(&mut self, nonblocking: bool) {
+        self.nonblocking = nonblocking;
+    }
     pub fn custom_flags(&mut self, flags: i32) {
         self.custom_flags = flags;
     }
-    #[cfg(not(target_os = "wasi"))]
+    #[cfg(not(any(target_os = "wasi", target_os = "web")))]
     pub fn mode(&mut self, mode: u32) {
         self.mode = mode as mode_t;
     }
@@ -1209,12 +1227,41 @@ impl OpenOptions {
             (_, _, true) => libc::O_CREAT | libc::O_EXCL,
         })
     }
+
+    fn get_open_flags(&self) -> io::Result<c_int> {
+        let mut flags = self.get_access_mode()?
+            | self.get_creation_mode()?
+            | (self.custom_flags as c_int & !libc::O_ACCMODE);
+
+        // ESP-IDF and Horizon do not support O_NOFOLLOW, so we skip setting it.
+        // Their filesystems do not have symbolic links, so no special handling is required.
+        #[cfg(not(any(target_os = "espidf", target_os = "horizon")))]
+        if self.nofollow {
+            flags |= libc::O_NOFOLLOW;
+        }
+
+        if self.nonblocking {
+            flags |= libc::O_NONBLOCK;
+        }
+
+        Ok(flags)
+    }
 }
 
 impl fmt::Debug for OpenOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let OpenOptions { read, write, append, truncate, create, create_new, custom_flags, mode } =
-            self;
+        let OpenOptions {
+            read,
+            write,
+            append,
+            truncate,
+            create,
+            create_new,
+            custom_flags,
+            nofollow,
+            nonblocking,
+            mode,
+        } = self;
         f.debug_struct("OpenOptions")
             .field("read", read)
             .field("write", write)
@@ -1222,6 +1269,8 @@ impl fmt::Debug for OpenOptions {
             .field("truncate", truncate)
             .field("create", create)
             .field("create_new", create_new)
+            .field("nofollow", nofollow)
+            .field("nonblocking", nonblocking)
             .field("custom_flags", custom_flags)
             .field("mode", &Mode(*mode))
             .finish()
@@ -1234,10 +1283,7 @@ impl File {
     }
 
     pub fn open_c(path: &CStr, opts: &OpenOptions) -> io::Result<File> {
-        let flags = libc::O_CLOEXEC
-            | opts.get_access_mode()?
-            | opts.get_creation_mode()?
-            | (opts.custom_flags as c_int & !libc::O_ACCMODE);
+        let flags = libc::O_CLOEXEC | opts.get_open_flags()?;
         // The third argument of `open64` is documented to have type `mode_t`. On
         // some platforms (like macOS, where `open64` is actually `open`), `mode_t` is `u16`.
         // However, since this is a variadic function, C integer promotion rules mean that on
@@ -1325,6 +1371,7 @@ impl File {
     pub fn lock(&self) -> io::Result<()> {
         cfg_select! {
             any(
+                target_os = "dragonfly",
                 target_os = "freebsd",
                 target_os = "fuchsia",
                 target_os = "hurd",
@@ -1349,6 +1396,7 @@ impl File {
     pub fn lock_shared(&self) -> io::Result<()> {
         cfg_select! {
             any(
+                target_os = "dragonfly",
                 target_os = "freebsd",
                 target_os = "fuchsia",
                 target_os = "hurd",
@@ -1373,6 +1421,7 @@ impl File {
     pub fn try_lock(&self) -> Result<(), TryLockError> {
         cfg_select! {
             any(
+                target_os = "dragonfly",
                 target_os = "freebsd",
                 target_os = "fuchsia",
                 target_os = "hurd",
@@ -1409,6 +1458,7 @@ impl File {
     pub fn try_lock_shared(&self) -> Result<(), TryLockError> {
         cfg_select! {
             any(
+                target_os = "dragonfly",
                 target_os = "freebsd",
                 target_os = "fuchsia",
                 target_os = "hurd",
@@ -1445,6 +1495,7 @@ impl File {
     pub fn unlock(&self) -> io::Result<()> {
         cfg_select! {
             any(
+                target_os = "dragonfly",
                 target_os = "freebsd",
                 target_os = "fuchsia",
                 target_os = "hurd",
@@ -1554,6 +1605,11 @@ impl File {
 
     pub fn duplicate(&self) -> io::Result<File> {
         self.0.duplicate().map(File)
+    }
+
+    #[cfg(not(any(target_os = "wasi", target_os = "web")))]
+    pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        self.0.set_nonblocking(nonblocking)
     }
 
     pub fn set_permissions(&self, perm: FilePermissions) -> io::Result<()> {
@@ -1733,7 +1789,7 @@ impl DirBuilder {
         run_path_with_cstr(p, &|p| cvt(unsafe { libc::mkdir(p.as_ptr(), self.mode) }).map(|_| ()))
     }
 
-    #[cfg(not(target_os = "wasi"))]
+    #[cfg(not(any(target_os = "wasi", target_os = "web")))]
     pub fn set_mode(&mut self, mode: u32) {
         self.mode = mode as mode_t;
     }
@@ -1772,27 +1828,27 @@ impl FromInner<FileDesc> for File {
     }
 }
 
-impl AsFd for File {
+impl fd::AsFd for File {
     #[inline]
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.0.as_fd()
     }
 }
 
-impl AsRawFd for File {
+impl fd::AsRawFd for File {
     #[inline]
     fn as_raw_fd(&self) -> RawFd {
         self.0.as_raw_fd()
     }
 }
 
-impl IntoRawFd for File {
+impl fd::IntoRawFd for File {
     fn into_raw_fd(self) -> RawFd {
         self.0.into_raw_fd()
     }
 }
 
-impl FromRawFd for File {
+impl fd::FromRawFd for File {
     unsafe fn from_raw_fd(raw_fd: RawFd) -> Self {
         Self(FromRawFd::from_raw_fd(raw_fd))
     }
@@ -1965,19 +2021,7 @@ pub fn set_perm_nofollow(p: &CStr, perm: FilePermissions) -> io::Result<()> {
         use crate::fs::{OpenOptions, Permissions};
 
         let mut options = OpenOptions::new();
-        options.read(true);
-
-        // ESP-IDF and Horizon do not support O_NOFOLLOW, so we skip setting it.
-        // Their filesystems do not have symbolic links, so no special handling is required.
-        #[cfg(not(any(target_os = "espidf", target_os = "horizon")))]
-        {
-            #[cfg(not(target_os = "wasi"))]
-            use crate::os::unix::fs::OpenOptionsExt;
-            #[cfg(target_os = "wasi")]
-            use crate::os::wasi::fs::OpenOptionsExt;
-
-            options.custom_flags(libc::O_NOFOLLOW);
-        }
+        options.read(true).nofollow(true);
 
         // SAFETY: Since this function is called with `with_native_path`
         // and that successfully converted the `&Path` to a `CString`,
@@ -2000,7 +2044,8 @@ pub fn set_perm_nofollow(p: &CStr, perm: FilePermissions) -> io::Result<()> {
         target_os = "netbsd",
         target_os = "dragonfly",
         target_os = "nto",
-        target_os = "qnx"
+        target_os = "qnx",
+        target_os = "nuttx",
     ))]
     {
         res = cvt_r(|| unsafe {
@@ -2038,6 +2083,14 @@ pub fn set_perm_nofollow(p: &CStr, perm: FilePermissions) -> io::Result<()> {
 
 pub fn rmdir(p: &CStr) -> io::Result<()> {
     cvt(unsafe { libc::rmdir(p.as_ptr()) }).map(|_| ())
+}
+
+pub fn exists(path: &CStr) -> io::Result<bool> {
+    match stat(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 pub fn readlink(c_path: &CStr) -> io::Result<PathBuf> {
@@ -2267,7 +2320,7 @@ pub fn set_times_nofollow(p: &CStr, times: FileTimes) -> io::Result<()> {
     set_times_impl(p, times, false)
 }
 
-#[cfg(any(target_os = "espidf", target_os = "wasi"))]
+#[cfg(any(target_os = "espidf", target_os = "wasi", target_os = "web"))]
 fn open_to_and_set_permissions(
     to: &Path,
     _reader_metadata: &crate::fs::Metadata,
@@ -2278,7 +2331,7 @@ fn open_to_and_set_permissions(
     Ok((writer, writer_metadata))
 }
 
-#[cfg(not(any(target_os = "espidf", target_os = "wasi")))]
+#[cfg(not(any(target_os = "espidf", target_os = "wasi", target_os = "web")))]
 fn open_to_and_set_permissions(
     to: &Path,
     reader_metadata: &crate::fs::Metadata,
@@ -2426,7 +2479,7 @@ pub fn copy(from: &Path, to: &Path) -> io::Result<u64> {
     Ok(bytes_copied as u64)
 }
 
-#[cfg(not(target_os = "wasi"))]
+#[cfg(not(any(target_os = "wasi", target_os = "web")))]
 pub fn chown(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
     run_path_with_cstr(path, &|path| {
         cvt(unsafe { libc::chown(path.as_ptr(), uid as libc::uid_t, gid as libc::gid_t) })
@@ -2434,13 +2487,13 @@ pub fn chown(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
     })
 }
 
-#[cfg(not(target_os = "wasi"))]
+#[cfg(not(any(target_os = "wasi", target_os = "web")))]
 pub fn fchown(fd: c_int, uid: u32, gid: u32) -> io::Result<()> {
     cvt(unsafe { libc::fchown(fd, uid as libc::uid_t, gid as libc::gid_t) })?;
     Ok(())
 }
 
-#[cfg(not(any(target_os = "vxworks", target_os = "wasi")))]
+#[cfg(not(any(target_os = "vxworks", target_os = "wasi", target_os = "web")))]
 pub fn lchown(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
     run_path_with_cstr(path, &|path| {
         cvt(unsafe { libc::lchown(path.as_ptr(), uid as libc::uid_t, gid as libc::gid_t) })
@@ -2454,7 +2507,12 @@ pub fn lchown(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
     Err(io::const_error!(io::ErrorKind::Unsupported, "lchown not supported by vxworks"))
 }
 
-#[cfg(not(any(target_os = "fuchsia", target_os = "vxworks", target_os = "wasi")))]
+#[cfg(not(any(
+    target_os = "fuchsia",
+    target_os = "vxworks",
+    target_os = "wasi",
+    target_os = "web"
+)))]
 pub fn chroot(dir: &Path) -> io::Result<()> {
     run_path_with_cstr(dir, &|dir| cvt(unsafe { libc::chroot(dir.as_ptr()) }).map(|_| ()))
 }
@@ -2465,7 +2523,7 @@ pub fn chroot(dir: &Path) -> io::Result<()> {
     Err(io::const_error!(io::ErrorKind::Unsupported, "chroot not supported by vxworks"))
 }
 
-#[cfg(not(target_os = "wasi"))]
+#[cfg(not(any(target_os = "wasi", target_os = "web")))]
 pub fn mkfifo(path: &Path, mode: u32) -> io::Result<()> {
     run_path_with_cstr(path, &|path| {
         cvt(unsafe { libc::mkfifo(path.as_ptr(), mode.try_into().unwrap()) }).map(|_| ())

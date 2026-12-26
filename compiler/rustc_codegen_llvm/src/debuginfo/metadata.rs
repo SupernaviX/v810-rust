@@ -1,10 +1,9 @@
 use std::borrow::Cow;
-use std::fmt::{self, Write};
-use std::hash::{Hash, Hasher};
+use std::fmt::Write;
 use std::path::PathBuf;
 use std::{assert_matches, iter, ptr};
 
-use libc::{c_longlong, c_uint};
+use libc::c_uint;
 use rustc_abi::{Align, Endian, Layout, NumScalableVectors, Size};
 use rustc_ast::{IntTy, UintTy};
 use rustc_codegen_ssa::debuginfo::type_names::{VTableNameKind, cpp_like_debuginfo};
@@ -36,38 +35,17 @@ use crate::common::CodegenCx;
 use crate::debuginfo::metadata::type_map::build_type_with_children;
 use crate::debuginfo::utils::{WidePtrKind, create_DIArray, wide_pointer_kind};
 use crate::debuginfo::{DIBuilderExt, dwarf_const};
-use crate::llvm::debuginfo::{
-    DIBasicType, DIBuilder, DICompositeType, DIDescriptor, DIFile, DIFlags, DILexicalBlock,
-    DIScope, DIType, DebugEmissionKind, DebugNameTableKind,
-};
-use crate::llvm::{self, FromGeneric, Value};
-
-impl PartialEq for llvm::Metadata {
-    fn eq(&self, other: &Self) -> bool {
-        ptr::eq(self, other)
-    }
-}
-
-impl Eq for llvm::Metadata {}
-
-impl Hash for llvm::Metadata {
-    fn hash<H: Hasher>(&self, hasher: &mut H) {
-        (self as *const Self).hash(hasher);
-    }
-}
-
-impl fmt::Debug for llvm::Metadata {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        (self as *const Self).fmt(f)
-    }
-}
+use crate::llvm::debuginfo::{DIBuilder, DIFlags, DebugEmissionKind, DebugNameTableKind};
+use crate::llvm::{self, FromGeneric, Metadata, Value};
 
 pub(super) const UNKNOWN_LINE_NUMBER: c_uint = 0;
 pub(super) const UNKNOWN_COLUMN_NUMBER: c_uint = 0;
 
-const NO_SCOPE_METADATA: Option<&DIScope> = None;
+fn no_scope_metadata<'ll>() -> Option<Metadata<'ll>> {
+    None
+}
 /// A function that returns an empty list of generic parameter debuginfo nodes.
-const NO_GENERICS: for<'ll> fn(&CodegenCx<'ll, '_>) -> SmallVec<Option<&'ll DIType>> =
+const NO_GENERICS: for<'ll> fn(&CodegenCx<'ll, '_>) -> SmallVec<Option<Metadata<'ll>>> =
     |_| SmallVec::new();
 
 // SmallVec is used quite a bit in this module, so create a shorthand.
@@ -105,17 +83,31 @@ fn build_fixed_size_array_di_node<'ll, 'tcx>(
         bug!("build_fixed_size_array_di_node() called with non-ty::Array type `{:?}`", array_type)
     };
 
-    let element_type_di_node = spanned_type_di_node(cx, *element_type, span);
+    let element_type_di_node = spanned_type_di_node(cx, element_type, span);
 
     return_if_di_node_created_in_meantime!(cx, unique_type_id);
 
     let (size, align) = cx.spanned_size_and_align_of(array_type, span);
 
-    let upper_bound = len
-        .try_to_target_usize(cx.tcx)
-        .expect("expected monomorphic const in codegen") as c_longlong;
+    let len = len.try_to_target_usize(cx.tcx).expect("expected monomorphic const in codegen");
 
-    let subrange = unsafe { llvm::LLVMDIBuilderGetOrCreateSubrange(DIB(cx), 0, upper_bound) };
+    let subrange = if let Ok(count) = len.try_into() {
+        unsafe { llvm::LLVMDIBuilderGetOrCreateSubrange(DIB(cx), 0, count) }
+    } else {
+        // ZST arrays can have a length that doesn't fit in i64, so then we use an expression.
+        let expr = [dwarf_const::DW_OP_constu, len];
+        unsafe {
+            let count = llvm::LLVMDIBuilderCreateExpression(DIB(cx), expr.as_ptr(), expr.len());
+            llvm::LLVMRustDIGetOrCreateSubrange(
+                DIB(cx),
+                Some(count),
+                llvm::LLVMValueAsMetadata(cx.const_i64(0)),
+                /* UB (upper bound) */ None,
+                /* Stride */ None,
+            )
+        }
+    };
+
     let subscripts = &[subrange];
 
     let di_node = unsafe {
@@ -154,20 +146,24 @@ fn build_pointer_or_reference_di_node<'ll, 'tcx>(
         cx.size_and_align_of(Ty::new_mut_ptr(cx.tcx, pointee_type))
     );
 
-    let pointee_type_di_node = match pointee_type.kind() {
-        // `&[T]` will look like `{ data_ptr: *const T, length: usize }`
-        ty::Slice(element_type) => spanned_type_di_node(cx, *element_type, span),
-        // `&str` will look like `{ data_ptr: *const u8, length: usize }`
-        ty::Str => type_di_node(cx, cx.tcx.types.u8),
+    let pointee_type_di_node = Some(pointee_type)
+        // LLVM defines `void*` using NULL (so `None`) for the pointee type arg, see:
+        // https://github.com/llvm/llvm-project/blob/llvmorg-23.1.6/llvm/docs/LangRef.md?plain=1#L6819
+        .filter(|pt_ty| !pt_ty.is_c_void(cx.tcx))
+        .map(|pt_ty| match pt_ty.kind() {
+            // `&[T]` will look like `{ data_ptr: *const T, length: usize }`
+            ty::Slice(element_type) => spanned_type_di_node(cx, element_type, span),
+            // `&str` will look like `{ data_ptr: *const u8, length: usize }`
+            ty::Str => type_di_node(cx, cx.tcx.types.u8),
 
-        // `&dyn K` will look like `{ pointer: _, vtable: _}`
-        // any Adt `Foo` containing an unsized type (eg `&[_]` or `&dyn _`)
-        //   will look like `{ data_ptr: *const Foo, length: usize }`
-        // and thin pointers `&Foo` will just look like `*const Foo`.
-        //
-        // in all those cases, we just use the pointee_type
-        _ => spanned_type_di_node(cx, pointee_type, span),
-    };
+            // `&dyn K` will look like `{ pointer: _, vtable: _}`
+            // any Adt `Foo` containing an unsized type (eg `&[_]` or `&dyn _`)
+            //   will look like `{ data_ptr: *const Foo, length: usize }`
+            // and thin pointers `&Foo` will just look like `*const Foo`.
+            //
+            // in all those cases, we just use the pointee_type
+            _ => spanned_type_di_node(cx, pointee_type, span),
+        });
 
     return_if_di_node_created_in_meantime!(cx, unique_type_id);
 
@@ -205,7 +201,7 @@ fn build_pointer_or_reference_di_node<'ll, 'tcx>(
                     &ptr_type_debuginfo_name,
                     None,
                     cx.size_and_align_of(ptr_type),
-                    NO_SCOPE_METADATA,
+                    no_scope_metadata(),
                     DIFlags::FlagZero,
                 ),
                 |cx, owner| {
@@ -329,15 +325,15 @@ fn build_subroutine_type_di_node<'ll, 'tcx>(
         ty::FnPtr(..) => (cx.tcx.data_layout.pointer_size(), cx.tcx.data_layout.pointer_align()),
         _ => unreachable!(),
     };
-    let di_node = create_pointer_type(cx, fn_di_node, size, align, &name);
+    let di_node = create_pointer_type(cx, Some(fn_di_node), size, align, &name);
 
     DINodeCreationResult::new(di_node, false)
 }
 
 pub(super) fn create_subroutine_type<'ll>(
     cx: &CodegenCx<'ll, '_>,
-    signature: &[Option<&'ll llvm::Metadata>],
-) -> &'ll DICompositeType {
+    signature: &[Option<Metadata<'ll>>],
+) -> Metadata<'ll> {
     unsafe {
         llvm::LLVMDIBuilderCreateSubroutineType(
             DIB(cx),
@@ -351,11 +347,11 @@ pub(super) fn create_subroutine_type<'ll>(
 
 fn create_pointer_type<'ll>(
     cx: &CodegenCx<'ll, '_>,
-    pointee_ty: &'ll llvm::Metadata,
+    pointee_ty: Option<Metadata<'ll>>,
     size: Size,
     align: Align,
     name: &str,
-) -> &'ll llvm::Metadata {
+) -> Metadata<'ll> {
     unsafe {
         llvm::LLVMDIBuilderCreatePointerType(
             DIB(cx),
@@ -387,7 +383,7 @@ fn build_dyn_type_di_node<'ll, 'tcx>(
                 &type_name,
                 None,
                 cx.size_and_align_of(dyn_type),
-                NO_SCOPE_METADATA,
+                no_scope_metadata(),
                 DIFlags::FlagZero,
             ),
             |_, _| smallvec![],
@@ -409,7 +405,7 @@ fn build_slice_type_di_node<'ll, 'tcx>(
     span: Span,
 ) -> DINodeCreationResult<'ll> {
     let element_type = match slice_type.kind() {
-        ty::Slice(element_type) => *element_type,
+        ty::Slice(element_type) => element_type,
         ty::Str => cx.tcx.types.u8,
         _ => {
             bug!(
@@ -441,7 +437,7 @@ fn build_slice_type_di_node<'ll, 'tcx>(
 ///
 /// This function will look up the debuginfo node in the TypeMap. If it can't find it, it
 /// will create the node by dispatching to the corresponding `build_*_di_node()` function.
-pub(crate) fn type_di_node<'ll, 'tcx>(cx: &CodegenCx<'ll, 'tcx>, t: Ty<'tcx>) -> &'ll DIType {
+pub(crate) fn type_di_node<'ll, 'tcx>(cx: &CodegenCx<'ll, 'tcx>, t: Ty<'tcx>) -> Metadata<'ll> {
     spanned_type_di_node(cx, t, DUMMY_SP)
 }
 
@@ -449,7 +445,7 @@ pub(crate) fn spanned_type_di_node<'ll, 'tcx>(
     cx: &CodegenCx<'ll, 'tcx>,
     t: Ty<'tcx>,
     span: Span,
-) -> &'ll DIType {
+) -> Metadata<'ll> {
     let unique_type_id = UniqueTypeId::for_ty(cx.tcx, t);
 
     if let Some(existing_di_node) = debug_context(cx).type_map.di_node_for_unique_id(unique_type_id)
@@ -459,7 +455,7 @@ pub(crate) fn spanned_type_di_node<'ll, 'tcx>(
 
     debug!("type_di_node: {:?} kind: {:?}", t, t.kind());
 
-    let DINodeCreationResult { di_node, already_stored_in_typemap } = match *t.kind() {
+    let DINodeCreationResult { di_node, already_stored_in_typemap } = match t.kind() {
         ty::Never | ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_) | ty::Float(_) => {
             build_basic_type_di_node(cx, t)
         }
@@ -523,7 +519,7 @@ pub(crate) fn spanned_type_di_node<'ll, 'tcx>(
                     }
                 };
 
-            assert_eq!(di_node_for_uid as *const _, di_node as *const _);
+            assert_eq!(di_node_for_uid, di_node);
         } else {
             debug_context(cx).type_map.insert(unique_type_id, di_node);
         }
@@ -533,8 +529,8 @@ pub(crate) fn spanned_type_di_node<'ll, 'tcx>(
 }
 
 // FIXME(mw): Cache this via a regular UniqueTypeId instead of an extra field in the debug context.
-fn recursion_marker_type_di_node<'ll, 'tcx>(cx: &CodegenCx<'ll, 'tcx>) -> &'ll DIType {
-    debug_context(cx).recursion_marker_type.get_or_init(move || {
+fn recursion_marker_type_di_node<'ll, 'tcx>(cx: &CodegenCx<'ll, 'tcx>) -> Metadata<'ll> {
+    *debug_context(cx).recursion_marker_type.get_or_init(move || {
         // The choice of type here is pretty arbitrary -
         // anything reading the debuginfo for a recursive
         // type is going to see *something* weird - the only
@@ -562,9 +558,12 @@ fn hex_encode(data: &[u8]) -> String {
     hex_string
 }
 
-pub(crate) fn file_metadata<'ll>(cx: &CodegenCx<'ll, '_>, source_file: &SourceFile) -> &'ll DIFile {
+pub(crate) fn file_metadata<'ll>(
+    cx: &CodegenCx<'ll, '_>,
+    source_file: &SourceFile,
+) -> Metadata<'ll> {
     let cache_key = Some((source_file.stable_id, source_file.src_hash));
-    return debug_context(cx)
+    return *debug_context(cx)
         .created_files
         .borrow_mut()
         .entry(cache_key)
@@ -574,7 +573,7 @@ pub(crate) fn file_metadata<'ll>(cx: &CodegenCx<'ll, '_>, source_file: &SourceFi
     fn alloc_new_file_metadata<'ll>(
         cx: &CodegenCx<'ll, '_>,
         source_file: &SourceFile,
-    ) -> &'ll DIFile {
+    ) -> Metadata<'ll> {
         debug!(?source_file.name);
 
         let (directory, file_name) = match &source_file.name {
@@ -635,8 +634,8 @@ pub(crate) fn file_metadata<'ll>(cx: &CodegenCx<'ll, '_>, source_file: &SourceFi
     }
 }
 
-fn unknown_file_metadata<'ll>(cx: &CodegenCx<'ll, '_>) -> &'ll DIFile {
-    debug_context(cx).created_files.borrow_mut().entry(None).or_insert_with(|| {
+fn unknown_file_metadata<'ll>(cx: &CodegenCx<'ll, '_>) -> Metadata<'ll> {
+    *debug_context(cx).created_files.borrow_mut().entry(None).or_insert_with(|| {
         create_file(DIB(cx), "<unknown>", "", "", llvm::ChecksumKind::None, None)
     })
 }
@@ -648,7 +647,7 @@ fn create_file<'ll>(
     hash_value: &str,
     hash_kind: llvm::ChecksumKind,
     source: Option<&str>,
-) -> &'ll DIFile {
+) -> Metadata<'ll> {
     unsafe {
         llvm::LLVMRustDIBuilderCreateFile(
             builder,
@@ -721,7 +720,7 @@ fn build_cpp_float_struct_di_node<'ll, 'tcx>(
             name,
             None,
             cx.size_and_align_of(float_ty),
-            NO_SCOPE_METADATA,
+            no_scope_metadata(),
             DIFlags::FlagZero,
         ),
         // Fields:
@@ -760,7 +759,10 @@ fn build_basic_type_di_node<'ll, 'tcx>(
     // .natvis visualizers (and perhaps other existing native debuggers?)
     let cpp_like_debuginfo = cpp_like_debuginfo(cx.tcx);
 
-    use dwarf_const::{DW_ATE_UTF, DW_ATE_boolean, DW_ATE_float, DW_ATE_signed, DW_ATE_unsigned};
+    use dwarf_const::{
+        DW_ATE_UTF, DW_ATE_boolean, DW_ATE_float, DW_ATE_signed, DW_ATE_signed_char,
+        DW_ATE_unsigned,
+    };
 
     let (name, encoding) = match t.kind() {
         ty::Never => ("!", DW_ATE_unsigned),
@@ -790,7 +792,15 @@ fn build_basic_type_di_node<'ll, 'tcx>(
         }
         ty::Float(ty::FloatTy::F32) if cpp_like_debuginfo => ("float", DW_ATE_float),
         ty::Float(ty::FloatTy::F64) if cpp_like_debuginfo => ("double", DW_ATE_float),
-        ty::Int(int_ty) => (int_ty.name_str(), DW_ATE_signed),
+        ty::Int(int_ty) => (
+            int_ty.name_str(),
+            // LLDB reads 8-bit `DW_ATE_signed` as `char`. This is fine on x86, where char is signed
+            // by default, but on ARM `char` is unsigned. This can cause the visualizers to display
+            // `i8` incorrectly since `SBType.GetBasicType` will return
+            // `lldb.eBasicTypeUnsignedChar` instead of `lldb.eBasicTypeChar`
+            // see: https://github.com/llvm/llvm-project/pull/250049
+            if matches!(int_ty, IntTy::I8) { DW_ATE_signed_char } else { DW_ATE_signed },
+        ),
         ty::Uint(uint_ty) => (uint_ty.name_str(), DW_ATE_unsigned),
         ty::Float(float_ty) => (float_ty.name_str(), DW_ATE_float),
         _ => bug!("debuginfo::build_basic_type_di_node - `t` is invalid type"),
@@ -871,7 +881,7 @@ fn create_basic_type<'ll, 'tcx>(
     name: &str,
     size: Size,
     encoding: u32,
-) -> &'ll DIBasicType {
+) -> Metadata<'ll> {
     unsafe {
         llvm::LLVMDIBuilderCreateBasicType(
             DIB(cx),
@@ -891,7 +901,7 @@ fn build_foreign_type_di_node<'ll, 'tcx>(
 ) -> DINodeCreationResult<'ll> {
     debug!("build_foreign_type_di_node: {:?}", t);
 
-    let &ty::Foreign(def_id) = unique_type_id.expect_ty().kind() else {
+    let ty::Foreign(def_id) = unique_type_id.expect_ty().kind() else {
         bug!(
             "build_foreign_type_di_node() called with unexpected type: {:?}",
             unique_type_id.expect_ty()
@@ -919,7 +929,7 @@ pub(crate) fn build_compile_unit_di_node<'ll, 'tcx>(
     tcx: TyCtxt<'tcx>,
     codegen_unit_name: &str,
     debug_context: &CodegenUnitDebugContext<'ll, 'tcx>,
-) -> &'ll DIDescriptor {
+) -> Metadata<'ll> {
     let mut name_in_debuginfo = tcx
         .sess
         .local_crate_source_file()
@@ -1019,14 +1029,14 @@ pub(crate) fn build_compile_unit_di_node<'ll, 'tcx>(
 /// Creates a `DW_TAG_member` entry inside the DIE represented by the given `type_di_node`.
 fn build_field_di_node<'ll, 'tcx>(
     cx: &CodegenCx<'ll, 'tcx>,
-    owner: &'ll DIScope,
+    owner: Metadata<'ll>,
     name: &str,
     layout: TyAndLayout<'tcx>,
     offset: Size,
     flags: DIFlags,
-    type_di_node: &'ll DIType,
+    type_di_node: Metadata<'ll>,
     def_id: Option<DefId>,
-) -> &'ll DIType {
+) -> Metadata<'ll> {
     let (file_metadata, line_number) = if cx.sess().opts.unstable_opts.debug_info_type_line_numbers
     {
         file_metadata_from_def_id(cx, def_id)
@@ -1048,15 +1058,15 @@ fn build_field_di_node<'ll, 'tcx>(
 
 fn create_member_type<'ll, 'tcx>(
     cx: &CodegenCx<'ll, 'tcx>,
-    owner: &'ll DIScope,
+    owner: Metadata<'ll>,
     name: &str,
-    file_metadata: &'ll DIType,
+    file_metadata: Metadata<'ll>,
     line_number: u32,
     layout: TyAndLayout<'tcx>,
     offset: Size,
     flags: DIFlags,
-    type_di_node: &'ll DIType,
-) -> &'ll DIType {
+    type_di_node: Metadata<'ll>,
+) -> Metadata<'ll> {
     unsafe {
         llvm::LLVMDIBuilderCreateMemberType(
             DIB(cx),
@@ -1123,7 +1133,7 @@ fn build_struct_type_di_node<'ll, 'tcx>(
             cx,
             unique_type_id,
             name,
-            *adt_def,
+            adt_def,
             parts,
             struct_type_and_layout.layout,
             def_location,
@@ -1205,7 +1215,7 @@ fn build_scalable_vector_di_node<'ll, 'tcx>(
     (element_count, element_ty, number_of_vectors): (u16, Ty<'tcx>, NumScalableVectors),
     layout: Layout<'tcx>,
     def_location: Option<DefinitionLocation<'ll>>,
-    containing_scope: &'ll DIScope,
+    containing_scope: Metadata<'ll>,
 ) -> DINodeCreationResult<'ll> {
     use dwarf_const::{DW_OP_bregx, DW_OP_constu, DW_OP_minus, DW_OP_mul};
     assert!(adt_def.repr().scalable());
@@ -1246,7 +1256,7 @@ fn build_scalable_vector_di_node<'ll, 'tcx>(
             di_builder,
             /* CountNode */ None,
             llvm::LLVMValueAsMetadata(cx.const_i64(0)),
-            upper,
+            Some(upper),
             /* Stride */ None,
         );
         let subscripts = create_DIArray(di_builder, &[Some(subrange)]);
@@ -1283,9 +1293,9 @@ fn build_scalable_vector_di_node<'ll, 'tcx>(
 fn build_upvar_field_di_nodes<'ll, 'tcx>(
     cx: &CodegenCx<'ll, 'tcx>,
     closure_or_coroutine_ty: Ty<'tcx>,
-    closure_or_coroutine_di_node: &'ll DIType,
-) -> SmallVec<&'ll DIType> {
-    let (&def_id, up_var_tys) = match closure_or_coroutine_ty.kind() {
+    closure_or_coroutine_di_node: Metadata<'ll>,
+) -> SmallVec<Metadata<'ll>> {
+    let (def_id, up_var_tys) = match closure_or_coroutine_ty.kind() {
         ty::Coroutine(def_id, args) => (def_id, args.as_coroutine().upvar_tys()),
         ty::Closure(def_id, args) => (def_id, args.as_closure().upvar_tys()),
         ty::CoroutineClosure(def_id, args) => (def_id, args.as_coroutine_closure().upvar_tys()),
@@ -1329,7 +1339,7 @@ fn build_tuple_type_di_node<'ll, 'tcx>(
     unique_type_id: UniqueTypeId<'tcx>,
 ) -> DINodeCreationResult<'ll> {
     let tuple_type = unique_type_id.expect_ty();
-    let &ty::Tuple(component_types) = tuple_type.kind() else {
+    let ty::Tuple(component_types) = tuple_type.kind() else {
         bug!("build_tuple_type_di_node() called with non-tuple-type: {:?}", tuple_type)
     };
 
@@ -1345,7 +1355,7 @@ fn build_tuple_type_di_node<'ll, 'tcx>(
             &type_name,
             None,
             size_and_align_of(tuple_type_and_layout),
-            NO_SCOPE_METADATA,
+            no_scope_metadata(),
             DIFlags::FlagZero,
         ),
         // Fields:
@@ -1377,8 +1387,7 @@ fn build_closure_env_di_node<'ll, 'tcx>(
     unique_type_id: UniqueTypeId<'tcx>,
 ) -> DINodeCreationResult<'ll> {
     let closure_env_type = unique_type_id.expect_ty();
-    let &(ty::Closure(def_id, _) | ty::CoroutineClosure(def_id, _)) = closure_env_type.kind()
-    else {
+    let (ty::Closure(def_id, _) | ty::CoroutineClosure(def_id, _)) = closure_env_type.kind() else {
         bug!("build_closure_env_di_node() called with non-closure-type: {:?}", closure_env_type)
     };
     let containing_scope = get_namespace_for_item(cx, def_id);
@@ -1475,8 +1484,8 @@ fn build_union_type_di_node<'ll, 'tcx>(
 fn build_generic_type_param_di_nodes<'ll, 'tcx>(
     cx: &CodegenCx<'ll, 'tcx>,
     ty: Ty<'tcx>,
-) -> SmallVec<Option<&'ll DIType>> {
-    if let ty::Adt(def, args) = *ty.kind() {
+) -> SmallVec<Option<Metadata<'ll>>> {
+    if let ty::Adt(def, args) = ty.kind() {
         // FIXME: also do consts?
         if args.types().next().is_some() {
             let generics = cx.tcx.generics_of(def.did());
@@ -1563,6 +1572,54 @@ pub(crate) fn build_global_var_di_node<'ll>(
     );
 }
 
+/// Creates debug information for the given constant.
+///
+/// Adds the created debuginfo nodes directly to the crate's IR.
+pub(crate) fn build_const_var_di_node<'ll>(cx: &CodegenCx<'ll, '_>, def_id: DefId, value: u64) {
+    use crate::debuginfo::dwarf_const::{DW_OP_constu, DW_OP_stack_value};
+
+    if cx.dbg_cx.is_none() {
+        return;
+    }
+
+    // Only create type information if full debuginfo is enabled
+    if !(cx.sess().opts.debuginfo == DebugInfo::Full
+        && cx.sess().opts.unstable_opts.debug_info_const_items)
+    {
+        return;
+    }
+
+    let tcx = cx.tcx;
+
+    let var_scope = get_namespace_for_item(cx, def_id);
+    let (file_metadata, line_number) = file_metadata_from_def_id(cx, Some(def_id));
+
+    let variable_type = Instance::mono(cx.tcx, def_id).ty(cx.tcx, cx.typing_env());
+    let type_di_node = type_di_node(cx, variable_type);
+    let var_name = tcx.item_name(def_id);
+    let var_name = var_name.as_str();
+
+    let expr = DIB(cx).create_expression(&[DW_OP_constu, value, DW_OP_stack_value]);
+
+    unsafe {
+        llvm::LLVMDIBuilderCreateGlobalVariableExpression(
+            DIB(cx),
+            Some(var_scope),
+            var_name.as_ptr(),
+            var_name.len(),
+            std::ptr::null(), // Linkage, not relevant for DI-only consts
+            0,                // LinkLen, ditto
+            file_metadata,
+            line_number,
+            type_di_node,
+            llvm::TRUE, // LocalToUnit, concerns linkage, not relevant for DI-only consts
+            expr,
+            None, // Decl
+            0,    // AlignInBits, not needed for an inline value
+        );
+    }
+}
+
 /// Generates LLVM debuginfo for a vtable.
 ///
 /// The vtable type looks like a struct with a field for each function pointer and super-trait
@@ -1576,14 +1633,14 @@ fn build_vtable_type_di_node<'ll, 'tcx>(
     cx: &CodegenCx<'ll, 'tcx>,
     ty: Ty<'tcx>,
     poly_trait_ref: Option<ty::ExistentialTraitRef<'tcx>>,
-) -> &'ll DIType {
+) -> Metadata<'ll> {
     let tcx = cx.tcx;
 
     let vtable_entries = if let Some(poly_trait_ref) = poly_trait_ref {
         let trait_ref = poly_trait_ref.with_self_ty(tcx, ty);
         let trait_ref = tcx.erase_and_anonymize_regions(trait_ref);
 
-        tcx.vtable_entries(trait_ref)
+        tcx.vtable_entries(trait_ref).unwrap_or_else(|guar| guar.raise_fatal())
     } else {
         TyCtxt::COMMON_VTABLE_ENTRIES
     };
@@ -1619,7 +1676,7 @@ fn build_vtable_type_di_node<'ll, 'tcx>(
             &vtable_type_name,
             None,
             (size, pointer_align),
-            NO_SCOPE_METADATA,
+            no_scope_metadata(),
             DIFlags::FlagArtificial,
         ),
         |cx, vtable_type_di_node| {
@@ -1695,7 +1752,7 @@ fn build_unsafe_binder_type_di_node<'ll, 'tcx>(
             &type_name,
             None,
             cx.size_and_align_of(binder_type),
-            NO_SCOPE_METADATA,
+            no_scope_metadata(),
             DIFlags::FlagZero,
         ),
         |cx, unsafe_binder_type_di_node| {
@@ -1735,10 +1792,59 @@ fn find_vtable_behind_cast<'ll>(vtable: Value<'ll>) -> Value<'ll> {
     vtable
 }
 
+/// From where can virtual calls using this vtable be made?
+///
+/// See also <https://llvm.org/docs/TypeMetadata.html#vcall-visibility-metadata>.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum VCallVisibility {
+    /// Virtual function calls using this vtable could be made from external code.
+    Public = 0,
+    /// All virtual function calls which might use this vtable are in the current LTO unit,
+    /// meaning they will be in the current module once LTO linking has been performed.
+    LinkageUnit = 1,
+    /// All virtual function calls which might use this vtable are in the current module.
+    TranslationUnit = 2,
+}
+
+impl VCallVisibility {
+    fn for_trait<'ll, 'tcx>(
+        cx: &CodegenCx<'ll, 'tcx>,
+        trait_ref: &ExistentialTraitRef<'tcx>,
+    ) -> Self {
+        let lto = cx.sess().lto();
+        let trait_vis = cx.tcx.visibility(trait_ref.def_id);
+        let cgus = cx.sess().codegen_units().as_usize();
+        let single_cgu = cgus == 1;
+
+        // Because LLVM requires full LTO for the virtual function elimination optimization to
+        // apply, only the `Lto::Fat` cases are relevant currently.
+        match (lto, trait_vis, single_cgu) {
+            // If there is not LTO and the visibility in public, we have to assume that the vtable
+            // can be seen from anywhere. With multiple CGUs, the vtable is quasi-public.
+            (Lto::No | Lto::ThinLocal, Visibility::Public, _)
+            | (Lto::No, Visibility::Restricted(_), false) => VCallVisibility::Public,
+            // With LTO and a quasi-public visibility, the usages of the functions of the vtable are
+            // all known by the `LinkageUnit`.
+            // FIXME: LLVM only supports this optimization for `Lto::Fat` currently. Once it also
+            // supports `Lto::Thin` the `VCallVisibility` may have to be adjusted for those.
+            (Lto::Fat | Lto::Thin, Visibility::Public, _)
+            | (Lto::ThinLocal | Lto::Thin | Lto::Fat, Visibility::Restricted(_), false) => {
+                VCallVisibility::LinkageUnit
+            }
+            // If there is only one CGU, private vtables can only be seen by that CGU/translation
+            // unit and therefore we know of all usages of functions in the vtable.
+            (_, Visibility::Restricted(_), true) => VCallVisibility::TranslationUnit,
+        }
+    }
+}
+
+/// Apply the virtual call visibility metadata to the vtable.
+///
+/// Adds a !type annotation for every trait in the trait hierarchy, and a !vcall_visibility
+/// annotation based on the most visible trait in the hierarchy.
 pub(crate) fn apply_vcall_visibility_metadata<'ll, 'tcx>(
     cx: &CodegenCx<'ll, 'tcx>,
-    ty: Ty<'tcx>,
-    trait_ref: Option<ExistentialTraitRef<'tcx>>,
+    trait_hierarchy: &[ExistentialTraitRef<'tcx>],
     vtable: Value<'ll>,
 ) {
     // FIXME(flip1995): The virtual function elimination optimization only works with full LTO in
@@ -1747,51 +1853,29 @@ pub(crate) fn apply_vcall_visibility_metadata<'ll, 'tcx>(
         return;
     }
 
-    enum VCallVisibility {
-        Public = 0,
-        LinkageUnit = 1,
-        TranslationUnit = 2,
-    }
-
-    let Some(trait_ref) = trait_ref else { return };
-
-    // Unwrap potential addrspacecast
-    let vtable = find_vtable_behind_cast(vtable);
-    let trait_ref_self = trait_ref.with_self_ty(cx.tcx, ty);
-    let trait_def_id = trait_ref_self.def_id;
-    let trait_vis = cx.tcx.visibility(trait_def_id);
-
-    let cgus = cx.sess().codegen_units().as_usize();
-    let single_cgu = cgus == 1;
-
-    let lto = cx.sess().lto();
-
-    // Since LLVM requires full LTO for the virtual function elimination optimization to apply,
-    // only the `Lto::Fat` cases are relevant currently.
-    let vcall_visibility = match (lto, trait_vis, single_cgu) {
-        // If there is not LTO and the visibility in public, we have to assume that the vtable can
-        // be seen from anywhere. With multiple CGUs, the vtable is quasi-public.
-        (Lto::No | Lto::ThinLocal, Visibility::Public, _)
-        | (Lto::No, Visibility::Restricted(_), false) => VCallVisibility::Public,
-        // With LTO and a quasi-public visibility, the usages of the functions of the vtable are
-        // all known by the `LinkageUnit`.
-        // FIXME: LLVM only supports this optimization for `Lto::Fat` currently. Once it also
-        // supports `Lto::Thin` the `VCallVisibility` may have to be adjusted for those.
-        (Lto::Fat | Lto::Thin, Visibility::Public, _)
-        | (Lto::ThinLocal | Lto::Thin | Lto::Fat, Visibility::Restricted(_), false) => {
-            VCallVisibility::LinkageUnit
-        }
-        // If there is only one CGU, private vtables can only be seen by that CGU/translation unit
-        // and therefore we know of all usages of functions in the vtable.
-        (_, Visibility::Restricted(_), true) => VCallVisibility::TranslationUnit,
+    // Find the smallest "scope" from which virtual calls using this vtable can be made.
+    let Some(vcall_visibility) =
+        trait_hierarchy.iter().map(|trait_ref| VCallVisibility::for_trait(cx, trait_ref)).min()
+    else {
+        return;
     };
 
-    let trait_ref_typeid = typeid_for_trait_ref(cx.tcx, trait_ref);
-    let typeid = cx.create_metadata(trait_ref_typeid.as_bytes());
+    // Unwrap a potential addrspacecast.
+    let vtable = find_vtable_behind_cast(vtable);
 
-    let type_ = [llvm::LLVMValueAsMetadata(cx.const_usize(0)), typeid];
-    cx.global_add_metadata_node(vtable, llvm::MD_type, &type_);
+    // The start of a Rust vtable is at offset 0 of a `&dyn T`'s address.
+    let vtable_offset = 0;
 
+    // Add `!type !{i64 0, !"typeid"}` to the vtable for each trait in the hierarchy.
+    for trait_ref in trait_hierarchy {
+        let trait_ref_typeid = typeid_for_trait_ref(cx.tcx, *trait_ref);
+        let typeid = cx.create_metadata(trait_ref_typeid.as_bytes());
+
+        let type_ = [llvm::LLVMValueAsMetadata(cx.const_u64(vtable_offset)), typeid];
+        cx.global_add_metadata_node(vtable, llvm::MD_type, &type_);
+    }
+
+    // Add `!vcall_visibility !{i64 vis}` to the vtable.
     let vcall_visibility = [llvm::LLVMValueAsMetadata(cx.const_u64(vcall_visibility as u64))];
     cx.global_set_metadata_node(vtable, llvm::MD_vcall_visibility, &vcall_visibility);
 }
@@ -1828,7 +1912,7 @@ pub(crate) fn create_vtable_di_node<'ll, 'tcx>(
     let vtable_type_di_node = build_vtable_type_di_node(cx, ty, poly_trait_ref);
 
     DIB(cx).create_static_variable(
-        NO_SCOPE_METADATA,
+        no_scope_metadata(),
         &vtable_name,
         "", // (linkage_name)
         unknown_file_metadata(cx),
@@ -1844,9 +1928,9 @@ pub(crate) fn create_vtable_di_node<'ll, 'tcx>(
 /// Creates an "extension" of an existing `DIScope` into another file.
 pub(crate) fn extend_scope_to_file<'ll>(
     cx: &CodegenCx<'ll, '_>,
-    scope_metadata: &'ll DIScope,
+    scope_metadata: Metadata<'ll>,
     file: &SourceFile,
-) -> &'ll DILexicalBlock {
+) -> Metadata<'ll> {
     let file_metadata = file_metadata(cx, file);
     unsafe {
         llvm::LLVMDIBuilderCreateLexicalBlockFile(
@@ -1869,7 +1953,7 @@ fn tuple_field_name(field_index: usize) -> Cow<'static, str> {
         .unwrap_or_else(|| Cow::from(format!("__{field_index}")))
 }
 
-pub(crate) type DefinitionLocation<'ll> = (&'ll DIFile, c_uint);
+pub(crate) type DefinitionLocation<'ll> = (Metadata<'ll>, c_uint);
 
 pub(crate) fn file_metadata_from_def_id<'ll>(
     cx: &CodegenCx<'ll, '_>,

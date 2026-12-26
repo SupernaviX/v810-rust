@@ -1,5 +1,8 @@
 #![feature(macro_metavar_expr_concat, rustc_private)]
 
+#[expect(unused_extern_crates, reason = "required to link to rustc crates using `cargo test`")]
+extern crate rustc_driver;
+
 // Needed by `declare_clippy_lint!`.
 pub extern crate rustc_lint;
 
@@ -134,7 +137,7 @@ macro_rules! declare_clippy_lint_inner {
             $vis clippy::$lint_name,
             $level,
             $desc,
-            report_in_external_macro:true
+            @report_in_external_macro = true
             $(, @eval_always = $eval_always)?
         }
 

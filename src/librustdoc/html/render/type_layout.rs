@@ -1,10 +1,9 @@
 use std::fmt;
 
 use askama::Template;
-use rustc_abi::{Primitive, TagEncoding, Variants};
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty;
-use rustc_middle::ty::layout::LayoutError;
+use rustc_middle::ty::layout::{LayoutCx, LayoutError};
 use rustc_span::span_bug;
 use rustc_span::symbol::Symbol;
 
@@ -27,38 +26,29 @@ struct TypeLayoutSize {
 
 pub(crate) fn document_type_layout(cx: &Context<'_>, ty_def_id: DefId) -> impl fmt::Display {
     fmt::from_fn(move |f| {
-        if !cx.shared.show_type_layout {
+        if !cx.show_type_layout {
             return Ok(());
         }
 
-        let tcx = cx.tcx();
-        let typing_env = ty::TypingEnv::post_analysis(tcx, ty_def_id);
+        let tcx = cx.tcx;
+        let typing_env = ty::TypingEnv::post_analysis_no_rigid_aliases(tcx, ty_def_id);
         let ty = tcx.type_of(ty_def_id).instantiate_identity().skip_norm_wip();
         let type_layout = tcx.layout_of(typing_env.as_query_input(ty));
 
         let variants = if let Ok(type_layout) = type_layout
-            && let Variants::Multiple { variants, tag, tag_encoding, .. } =
-                type_layout.layout.variants()
-            && !variants.is_empty()
+            && let Some(variants) =
+                type_layout.variant_sizes_without_trailing_padding(&LayoutCx::new(tcx, typing_env))
         {
-            let tag_size = if let TagEncoding::Niche { .. } = tag_encoding {
-                0
-            } else if let Primitive::Int(i, _) = tag.primitive() {
-                i.size().bytes()
-            } else {
-                span_bug!(tcx.def_span(ty_def_id), "tag is neither niche nor int")
-            };
             variants
-                .iter_enumerated()
-                .map(|(variant_idx, variant_layout)| {
+                .map(|(variant_idx, size, variant_layout)| {
                     let ty::Adt(adt, _) = type_layout.ty.kind() else {
                         span_bug!(tcx.def_span(ty_def_id), "not an adt")
                     };
                     let name = adt.variant(variant_idx).name;
-                    let is_unsized = variant_layout.backend_repr.is_unsized();
+                    let is_unsized = type_layout.backend_repr.is_unsized();
                     let is_uninhabited = variant_layout.is_uninhabited();
-                    let size = variant_layout.size.bytes() - tag_size;
-                    let type_layout_size = TypeLayoutSize { is_unsized, is_uninhabited, size };
+                    let type_layout_size =
+                        TypeLayoutSize { is_unsized, is_uninhabited, size: size.bytes() };
                     (name, type_layout_size)
                 })
                 .collect()

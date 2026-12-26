@@ -1,7 +1,5 @@
 use std::any::Any;
 use std::collections::BTreeMap;
-use std::convert::BoundedCastFromInt;
-use std::fs::{Dir, File};
 use std::io::{ErrorKind, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::marker::CoercePointee;
 use std::ops::Deref;
@@ -109,7 +107,7 @@ impl<T: ?Sized> WeakFileDescriptionRef<T> {
     }
 }
 
-impl<T> VisitProvenance for FileDescriptionRef<T> {
+impl<T: ?Sized> VisitProvenance for FileDescriptionRef<T> {
     fn visit_provenance(&self, _visit: &mut VisitWith<'_>) {
         // All our FileDescription instances do not have any provenance.
     }
@@ -221,7 +219,7 @@ pub trait FileDescription: std::fmt::Debug + FileDescriptionExt {
     }
 
     /// Get the current I/O readiness of the file description.
-    fn readiness(&self) -> Readiness {
+    fn readiness<'tcx>(&self, _tcx: TyCtxt<'tcx>) -> Readiness {
         panic!("FD type {} implements `readiness_watched` but not `readiness`", self.name());
     }
 }
@@ -278,7 +276,7 @@ impl FileDescription for Stdin {
         Some(&self.watched)
     }
 
-    fn readiness(&self) -> Readiness {
+    fn readiness<'tcx>(&self, _tcx: TyCtxt<'tcx>) -> Readiness {
         // Stdin is readable (we never return EWOULDBLOCK above) and also writable (since that never
         // blocks either). This matches what we see on Linux.
         let mut readiness = Readiness::EMPTY;
@@ -346,7 +344,7 @@ impl FileDescription for Stdout {
         Some(&self.watched)
     }
 
-    fn readiness(&self) -> Readiness {
+    fn readiness<'tcx>(&self, _tcx: TyCtxt<'tcx>) -> Readiness {
         // stdout can always be written (we never return EWOULDBLOCK there) and never be read.
         let mut readiness = Readiness::EMPTY;
         readiness.writable = true;
@@ -406,7 +404,7 @@ impl FileDescription for Stderr {
         Some(&self.watched)
     }
 
-    fn readiness(&self) -> Readiness {
+    fn readiness<'tcx>(&self, _tcx: TyCtxt<'tcx>) -> Readiness {
         // stderr can always be written (we never return EWOULDBLOCK there) and never be read.
         let mut readiness = Readiness::EMPTY;
         readiness.writable = true;
@@ -458,7 +456,7 @@ impl FileDescription for NullOutput {
         Some(&self.watched)
     }
 
-    fn readiness(&self) -> Readiness {
+    fn readiness<'tcx>(&self, _tcx: TyCtxt<'tcx>) -> Readiness {
         // null output can always be written (we never return EWOULDBLOCK there) and never be read.
         let mut readiness = Readiness::EMPTY;
         readiness.writable = true;
@@ -472,7 +470,8 @@ impl FileDescription for NullOutput {
 
 #[derive(Debug)]
 pub struct FileHandle {
-    pub(crate) file: File,
+    pub(crate) file: fs::File,
+    pub(crate) file_type: fs::FileType,
     pub(crate) readable: bool,
     pub(crate) writable: bool,
     pub(crate) append: bool,
@@ -545,7 +544,9 @@ impl FileDescription for FileHandle {
         communicate_allowed: bool,
     ) -> InterpResult<'tcx, Either<io::Result<fs::Metadata>, &'static str>> {
         assert!(communicate_allowed);
-        interp_ok(Either::Left(self.file.metadata()))
+        interp_ok(Either::Left(
+            self.file.metadata().inspect(|m| assert_eq!(m.file_type(), self.file_type)),
+        ))
     }
 
     fn is_tty(&self, communicate_allowed: bool) -> bool {
@@ -556,8 +557,8 @@ impl FileDescription for FileHandle {
     fn short_fd_operations(&self) -> bool {
         // While short accesses on file-backed FDs are very rare (at least for sufficiently small
         // accesses), they can realistically happen when a signal interrupts the syscall.
-        // FIXME: we should return `false` if this is a named pipe...
-        true
+        // Checking `is_file` excludes named pipes and other special files.
+        self.file_type.is_file()
     }
 
     fn as_unix(self: FileDescriptionRef<Self>) -> FileDescriptionRef<dyn UnixFileDescription> {
@@ -567,7 +568,7 @@ impl FileDescription for FileHandle {
 
 #[derive(Debug)]
 pub struct DirHandle {
-    pub(super) dir: Dir,
+    pub(super) dir: fs::Dir,
 }
 
 impl FileDescription for DirHandle {
@@ -622,10 +623,15 @@ impl FileDescription for DirHandle {
     }
 }
 
+#[derive(Debug, Default, Copy, Clone)]
+pub struct FileDescriptorFlags {
+    pub is_cloexec: bool = false,
+}
+
 /// The file descriptor table
 #[derive(Debug)]
 pub struct FdTable {
-    fds: BTreeMap<FdNum, DynFileDescriptionRef>,
+    fds: BTreeMap<FdNum, (DynFileDescriptionRef, FileDescriptorFlags)>,
     /// Unique identifier for file description, used to differentiate between various file description.
     next_file_description_id: FdId,
 }
@@ -667,19 +673,24 @@ impl FdTable {
     /// Insert a new file description to the FdTable.
     pub fn insert_new(&mut self, fd: impl FileDescription) -> Option<FdNum> {
         let fd_ref = self.new_ref(fd);
-        self.insert(fd_ref)
+        self.insert(fd_ref, Default::default())
     }
 
     /// Insert an alias to an existing file description to the FdTable.
-    pub fn insert(&mut self, fd_ref: DynFileDescriptionRef) -> Option<FdNum> {
-        self.insert_with_min_num(fd_ref, 0)
+    pub fn insert(
+        &mut self,
+        fd_ref: DynFileDescriptionRef,
+        flags: FileDescriptorFlags,
+    ) -> Option<FdNum> {
+        self.insert_with_min_num(fd_ref, 0, flags)
     }
 
     /// Insert a file description, giving it a file descriptor that is at least `min_fd_num`.
     pub fn insert_with_min_num(
         &mut self,
-        file_handle: DynFileDescriptionRef,
+        desc: DynFileDescriptionRef,
         min_fd_num: FdNum,
+        flags: FileDescriptorFlags,
     ) -> Option<FdNum> {
         let mut candidate = min_fd_num;
         for (&fd_num, _) in self.fds.range(min_fd_num..) {
@@ -699,21 +710,33 @@ impl FdTable {
             return None;
         }
 
-        self.fds.try_insert(candidate, file_handle).unwrap();
+        self.fds.try_insert(candidate, (desc, flags)).unwrap();
         Some(candidate)
     }
 
     pub fn get(&self, fd_num: FdNum) -> Option<DynFileDescriptionRef> {
         let fd = self.fds.get(&fd_num)?;
-        Some(fd.clone())
+        Some(fd.0.clone())
     }
 
     pub fn remove(&mut self, fd_num: FdNum) -> Option<DynFileDescriptionRef> {
-        self.fds.remove(&fd_num)
+        self.fds.remove(&fd_num).map(|fd| fd.0)
     }
 
-    pub fn is_fd_num(&self, fd_num: FdNum) -> bool {
-        self.fds.contains_key(&fd_num)
+    pub fn get_flags(&self, fd_num: FdNum) -> Option<&FileDescriptorFlags> {
+        let fd = self.fds.get(&fd_num)?;
+        Some(&fd.1)
+    }
+
+    pub fn get_flags_mut(&mut self, fd_num: FdNum) -> Option<&mut FileDescriptorFlags> {
+        let fd = self.fds.get_mut(&fd_num)?;
+        Some(&mut fd.1)
+    }
+
+    pub fn iter(
+        &self,
+    ) -> impl Iterator<Item = (&FdNum, &(DynFileDescriptionRef, FileDescriptorFlags))> {
+        self.fds.iter()
     }
 }
 
@@ -729,8 +752,9 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
     ) -> InterpResult<'tcx, Result<u64, IoError>> {
         let ecx = self.eval_context_mut();
 
-        let len = usize::saturating_cast_from(len);
-        let mut bytes = vec![0; len];
+        // Since `len` bytes have already been confirmed to exist at `ptr`, this cannot exceed the
+        // hosts's `usize`.
+        let mut bytes = vec![0; usize::try_from(len).unwrap()];
         let result = read_cb(&mut bytes);
         match result {
             Ok(read_size) => {
@@ -753,7 +777,6 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
     ) -> InterpResult<'tcx, Result<u64, IoError>> {
         let ecx = self.eval_context_ref();
 
-        let len = usize::saturating_cast_from(len);
         let bytes = ecx.read_bytes_ptr_strip_provenance(ptr, Size::from_bytes(len))?;
         let result = write_cb(bytes);
         interp_ok(result.map_err(IoError::HostError).map(|written_size| written_size.to_u64()))
@@ -767,7 +790,7 @@ pub fn open_file_or_dir(
     root: Option<&fs::Dir>,
     path: &std::path::Path,
     opts: &fs::OpenOptions,
-) -> io::Result<Either<fs::File, fs::Dir>> {
+) -> io::Result<(Either<fs::File, fs::Dir>, fs::FileType)> {
     // On Unix, `open`/`openat` works for files and directories.
     // On Windows, that fails with `PermissionDenied`, so we need to open an `fs::Dir` instead.
     // (But that may succeed even on a file! So we still have to check the metadata.)
@@ -784,16 +807,16 @@ pub fn open_file_or_dir(
             // have to use `open_dir`.
             let dir = match root {
                 Some(root) => root.open_dir_with(path, opts),
-                None => Dir::open_with(path, opts),
+                None => fs::Dir::open_with(path, opts),
             };
             match dir {
                 // Convert back to file so it always has the same type.
-                Ok(dir) => Ok(File::from(OwnedHandle::from(dir))),
+                Ok(dir) => Ok(fs::File::from(OwnedHandle::from(dir))),
                 Err(err2) => {
-                    // If this 2nd attempt says "not a directory", preserve the original error. It's
-                    // possible that we lost a race twice if this keeps being changed from directory
-                    // to file and back. However, in that case it was entirely non-existent for a
-                    // little while, so returning an error is still fine.
+                    // It's possible that we lost a race twice if this keeps being changed from
+                    // directory to file and back. However, in that case it was entirely
+                    // non-existent for a little while, so returning an error is still fine.
+                    // If this 2nd attempt says "not a directory", preserve the original error.
                     Err(if err2.kind() == io::ErrorKind::NotADirectory { err } else { err2 })
                 }
             }
@@ -803,21 +826,21 @@ pub fn open_file_or_dir(
     });
     let file = file?;
 
-    let metadata = file.metadata().expect("just-opened file/dir should have metadata");
-    if metadata.is_dir() {
-        assert!(!metadata.is_symlink()); // Rust makes this mutually exclusive with `is_dir`
+    let file_type = file.metadata().expect("just-opened file/dir should have metadata").file_type();
+    assert!(!file_type.is_symlink()); // we either follow symlinks or error, never open them
+    if file_type.is_dir() {
         // Convert to dir.
         cfg_select! {
             unix => {
                 use std::os::fd::OwnedFd;
-                Ok(Either::Right(OwnedFd::from(file).into()))
+                Ok((Either::Right(OwnedFd::from(file).into()), file_type))
             }
             windows => {
                 use std::os::windows::io::OwnedHandle;
-                Ok(Either::Right(OwnedHandle::from(file).into()))
+                Ok((Either::Right(OwnedHandle::from(file).into()), file_type))
             }
         }
     } else {
-        Ok(Either::Left(file))
+        Ok((Either::Left(file), file_type))
     }
 }

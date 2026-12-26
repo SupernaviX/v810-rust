@@ -82,7 +82,7 @@ impl SplatSemantic {
 
 enum TraitOrImpl {
     Trait { vis: Span, constness: Const },
-    TraitImpl { constness: Const, polarity: ImplPolarity, trait_ref_span: Span },
+    TraitImpl { constness: Const, polarity: ImplPolarity, span: Span },
     Impl { constness: Const },
 }
 
@@ -329,11 +329,11 @@ impl<'a> AstValidator<'a> {
             && let TraitOrImpl::TraitImpl {
                 constness: Const::No,
                 polarity: ImplPolarity::Positive,
-                trait_ref_span,
+                span: impl_span,
                 ..
             } = parent
         {
-            Some(trait_ref_span.shrink_to_lo())
+            Some(impl_span.shrink_to_lo())
         } else {
             None
         };
@@ -398,7 +398,6 @@ impl<'a> AstValidator<'a> {
         self.check_decl_num_args(fn_decl);
         let c_variadic_span = self.check_decl_cvariadic_pos(fn_decl);
         self.check_decl_splatting(fn_decl, c_variadic_span, splat_semantic);
-        self.check_decl_attrs(&fn_decl.inputs);
         self.check_decl_self_param(&fn_decl.inputs, self_semantic);
         self.check_decl_const_param(&fn_decl.inputs);
     }
@@ -496,6 +495,20 @@ impl<'a> AstValidator<'a> {
                 self.dcx().emit_err(diagnostics::CVarArgsAndSplat { spans: splatted_spans });
             }
 
+            let const_param_spans = fn_decl
+                .inputs
+                .iter()
+                .filter(|param| param.is_const_param())
+                .map(|param| param.span);
+            let mut const_param_and_splat_spans: Vec<Span> = splatted_spans();
+            let splat_span_count = const_param_and_splat_spans.len();
+            const_param_and_splat_spans.extend(const_param_spans);
+            if const_param_and_splat_spans.len() > splat_span_count {
+                self.dcx().emit_err(diagnostics::ConstParamAndSplat {
+                    spans: const_param_and_splat_spans,
+                });
+            }
+
             // Splatting is not allowed on closures, or some function ABIs.
             match splat_semantic {
                 SplatSemantic::NoClosures(closure_span) => {
@@ -513,16 +526,6 @@ impl<'a> AstValidator<'a> {
                     });
                 }
                 SplatSemantic::Yes => {}
-            }
-        }
-    }
-
-    fn check_decl_attrs(&self, fn_inputs: &[Param]) {
-        for param in fn_inputs {
-            for attr in &param.attrs {
-                if attr.is_doc_comment() {
-                    self.dcx().emit_err(diagnostics::FnParamDocComment { span: attr.span });
-                }
             }
         }
     }
@@ -1463,7 +1466,7 @@ impl Visitor<'_> for AstValidator<'_> {
                     Some(TraitOrImpl::TraitImpl {
                         constness: *constness,
                         polarity: *polarity,
-                        trait_ref_span: t.path.span,
+                        span: item.span,
                     }),
                     |this| {
                         walk_list!(
@@ -1908,10 +1911,10 @@ impl Visitor<'_> for AstValidator<'_> {
                             }
                         }
                         // The lowered form of parenthesized generic args contains an associated type binding.
-                        Some(ast::GenericArgs::Parenthesized(args)) => {
+                        Some(ast::GenericArgs::Parenthesized(_)) => {
                             self.dcx().emit_err(
                                 diagnostics::NegativeBoundWithParentheticalNotation {
-                                    span: args.span,
+                                    span: segment.span(),
                                 },
                             );
                         }
@@ -2067,8 +2070,8 @@ impl Visitor<'_> for AstValidator<'_> {
         self.check_defaultness(
             item.span,
             defaultness,
-            // `default` is allowed on all associated items in impls.
-            AllowDefault::when(matches!(ctxt, AssocCtxt::Impl { .. })),
+            // `default` is allowed on all associated items in trait impls.
+            AllowDefault::when(matches!(ctxt, AssocCtxt::Impl { of_trait: true })),
             // `final` is allowed on all associated *functions* in traits.
             AllowFinal::when(
                 ctxt == AssocCtxt::Trait && matches!(item.kind, AssocItemKind::Fn(..)),
@@ -2213,7 +2216,6 @@ impl Visitor<'_> for AstValidator<'_> {
     fn visit_path_segment(&mut self, seg: &PathSegment) -> Self::Result {
         if let Some(Parenthesized(args)) = &seg.args {
             self.check_decl_self_param(&args.inputs, SelfSemantic::No);
-            self.check_decl_attrs(&args.inputs);
             Self::check_decl_no_pat(&args.inputs, |span, _, _| {
                 self.dcx().emit_err(diagnostics::PatternParenthesizedArgList { span });
             });

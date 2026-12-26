@@ -15,7 +15,6 @@ use rustc_data_structures::memmap::{Mmap, MmapMut};
 use rustc_data_structures::owned_slice::slice_owned;
 use rustc_data_structures::stable_hash::{StableHash, StableHasher};
 use rustc_data_structures::sync::{par_for_each_in, par_join};
-use rustc_data_structures::temp_dir::MaybeTempDir;
 use rustc_data_structures::thousands::usize_with_underscores;
 use rustc_hir as hir;
 use rustc_hir::def_id::{CRATE_DEF_ID, LOCAL_CRATE, LocalDefId, LocalDefIdSet};
@@ -34,7 +33,8 @@ use rustc_middle::ty::fast_reject::{self, TreatParams};
 use rustc_serialize::opaque::FileEncoder;
 use rustc_serialize::{Decodable, Decoder, Encodable, Encoder};
 use rustc_session::config::mitigation_coverage::DeniedPartialMitigation;
-use rustc_session::config::{OptLevel, OutputType, TargetModifier};
+use rustc_session::config::{OptLevel, TargetModifier};
+use rustc_session::output::OutputType;
 use rustc_span::def_id::CRATE_MOD_ID;
 use rustc_span::hygiene::{
     HygieneEncodeContext, HygieneRemapper, HygieneRemappingResults, LocalExpnIdRemapper,
@@ -42,9 +42,10 @@ use rustc_span::hygiene::{
 };
 use rustc_span::{
     ByteSymbol, ExternalSource, FileName, LocalExpnId, SourceFile, SpanData, SpanEncoder,
-    StableSourceFileId, Symbol, SyntaxContext, bug, span_bug,
+    StableSourceFileId, Symbol, SyntaxContext, bug, span_bug, sym,
 };
 use rustc_structures::CrateType;
+use tempfile::TempDir;
 use tracing::{debug, instrument, trace};
 use twox_hash::XxHash3_128;
 
@@ -53,8 +54,8 @@ use crate::eii::EiiMapEncodedKeyValue;
 use crate::rmeta::remapped_def_id::RemappedRawDefId;
 use crate::rmeta::*;
 
-pub(super) struct EncodeContext<'a, 'tcx> {
-    opaque: FileEncoder<'a>,
+pub(super) struct EncodeContext<'tcx> {
+    opaque: FileEncoder,
     metadata_hasher: Arc<Mutex<XxHash3_128>>,
     tcx: TyCtxt<'tcx>,
     feat: &'tcx rustc_feature::Features,
@@ -106,7 +107,7 @@ macro_rules! encoder_methods {
     }
 }
 
-impl<'a, 'tcx> Encoder for EncodeContext<'a, 'tcx> {
+impl<'tcx> Encoder for EncodeContext<'tcx> {
     const DETERMINISTIC_HASH_MAP_ENCODE: bool = true;
 
     encoder_methods! {
@@ -127,14 +128,14 @@ impl<'a, 'tcx> Encoder for EncodeContext<'a, 'tcx> {
     }
 }
 
-impl<'a, 'tcx, T> Encodable<EncodeContext<'a, 'tcx>> for LazyValue<T> {
-    fn encode(&self, e: &mut EncodeContext<'a, 'tcx>) {
+impl<'tcx, T> Encodable<EncodeContext<'tcx>> for LazyValue<T> {
+    fn encode(&self, e: &mut EncodeContext<'tcx>) {
         e.emit_lazy_distance(self.position);
     }
 }
 
-impl<'a, 'tcx, T> Encodable<EncodeContext<'a, 'tcx>> for LazyArray<T> {
-    fn encode(&self, e: &mut EncodeContext<'a, 'tcx>) {
+impl<'tcx, T> Encodable<EncodeContext<'tcx>> for LazyArray<T> {
+    fn encode(&self, e: &mut EncodeContext<'tcx>) {
         e.emit_usize(self.num_elems);
         if self.num_elems > 0 {
             e.emit_lazy_distance(self.position)
@@ -142,21 +143,21 @@ impl<'a, 'tcx, T> Encodable<EncodeContext<'a, 'tcx>> for LazyArray<T> {
     }
 }
 
-impl<'a, 'tcx, Ie, Id, T> Encodable<EncodeContext<'a, 'tcx>> for LazyTable<Ie, Id, T> {
-    fn encode(&self, e: &mut EncodeContext<'a, 'tcx>) {
+impl<'tcx, Ie, Id, T> Encodable<EncodeContext<'tcx>> for LazyTable<Ie, Id, T> {
+    fn encode(&self, e: &mut EncodeContext<'tcx>) {
         e.emit_usize(self.width_and_sparse);
         e.emit_usize(self.len);
         e.emit_lazy_distance(self.position);
     }
 }
 
-impl<'a, 'tcx> Encodable<EncodeContext<'a, 'tcx>> for ExpnIndex {
-    fn encode(&self, s: &mut EncodeContext<'a, 'tcx>) {
+impl<'tcx> Encodable<EncodeContext<'tcx>> for ExpnIndex {
+    fn encode(&self, s: &mut EncodeContext<'tcx>) {
         s.emit_u32(self.as_u32());
     }
 }
 
-impl<'a, 'tcx> SpanEncoder for EncodeContext<'a, 'tcx> {
+impl<'tcx> SpanEncoder for EncodeContext<'tcx> {
     fn def_path_hasher(&self) -> impl Fn(DefId) -> DefPathHash {
         self.tcx.prelocked_def_path_hasher()
     }
@@ -276,8 +277,8 @@ fn bytes_needed(n: usize) -> usize {
     (usize::BITS - n.leading_zeros()).div_ceil(u8::BITS) as usize
 }
 
-impl<'a, 'tcx> Encodable<EncodeContext<'a, 'tcx>> for SpanData {
-    fn encode(&self, s: &mut EncodeContext<'a, 'tcx>) {
+impl<'tcx> Encodable<EncodeContext<'tcx>> for SpanData {
+    fn encode(&self, s: &mut EncodeContext<'tcx>) {
         // Don't serialize any `SyntaxContext`s from a proc-macro crate,
         // since we don't load proc-macro dependencies during serialization.
         // This means that any hygiene information from macros used *within*
@@ -419,14 +420,16 @@ impl<'a, 'tcx> Encodable<EncodeContext<'a, 'tcx>> for SpanData {
     }
 }
 
-impl<'a, 'tcx> Encodable<EncodeContext<'a, 'tcx>> for [u8] {
-    fn encode(&self, e: &mut EncodeContext<'a, 'tcx>) {
+impl<'tcx> Encodable<EncodeContext<'tcx>> for [u8] {
+    fn encode(&self, e: &mut EncodeContext<'tcx>) {
         Encoder::emit_usize(e, self.len());
         e.emit_raw_bytes(self);
     }
 }
 
-impl<'a, 'tcx> TyEncoder<'tcx> for EncodeContext<'a, 'tcx> {
+impl<'tcx> TyEncoder for EncodeContext<'tcx> {
+    type Interner = TyCtxt<'tcx>;
+
     const CLEAR_CROSS_CRATE: bool = true;
 
     fn position(&self) -> usize {
@@ -448,7 +451,7 @@ impl<'a, 'tcx> TyEncoder<'tcx> for EncodeContext<'a, 'tcx> {
     }
 }
 
-impl<'a, 'tcx> EncodeContext<'a, 'tcx> {
+impl<'tcx> EncodeContext<'tcx> {
     fn emit_lazy_distance(&mut self, position: NonZero<usize>) {
         let pos = position.get();
         let distance = match self.lazy_state {
@@ -476,7 +479,7 @@ impl<'a, 'tcx> EncodeContext<'a, 'tcx> {
         value: B,
     ) -> LazyValue<T>
     where
-        T::Value<'tcx>: Encodable<EncodeContext<'a, 'tcx>>,
+        T::Value<'tcx>: Encodable<EncodeContext<'tcx>>,
     {
         let pos = NonZero::new(self.position()).unwrap();
 
@@ -499,7 +502,7 @@ impl<'a, 'tcx> EncodeContext<'a, 'tcx> {
         values: I,
     ) -> LazyArray<T>
     where
-        T::Value<'tcx>: Encodable<EncodeContext<'a, 'tcx>>,
+        T::Value<'tcx>: Encodable<EncodeContext<'tcx>>,
     {
         let pos = NonZero::new(self.position()).unwrap();
 
@@ -647,8 +650,8 @@ impl<'a, 'tcx> EncodeContext<'a, 'tcx> {
         (self.syntax_context_remapping, self.local_expn_id_remapping) = tcx
             .with_stable_hashing_context(|mut ctx| {
                 (
-                    SyntaxContextRemapper::with(|r| r.remapping_results(&mut ctx)),
-                    LocalExpnIdRemapper::with(|r| r.remapping_results(&mut ctx)),
+                    SyntaxContextRemapper::with(|mut r| r.remapping_results(&mut ctx)),
+                    LocalExpnIdRemapper::with(|mut r| r.remapping_results(&mut ctx)),
                 )
             });
 
@@ -959,7 +962,7 @@ fn analyze_attr(attr: &rustc_attr_ir::Attribute, state: &mut AnalyzeAttrState) -
             true
         }
         Attribute::Parsed(p) => p.encode_cross_crate() == EncodeCrossCrate::Yes,
-        Attribute::Tool(_) | Attribute::DeriveHelper(_) => true,
+        Attribute::Tool { .. } | Attribute::DeriveHelper(_) => true,
     }
 }
 
@@ -1189,6 +1192,9 @@ fn should_encode_mir(
         DefKind::SyntheticCoroutineBody => (false, true),
         // Full-fledged functions + closures
         DefKind::AssocFn | DefKind::Fn | DefKind::Closure => {
+            if tcx.is_intrinsic_that_must_be_overridden(def_id) {
+                return (false, false);
+            }
             let opt = tcx.sess.opts.unstable_opts.always_encode_mir
                 || (reachable_set.is_some_and(|reachable_set| reachable_set.contains(&def_id))
                     && (tcx.generics_of(def_id).requires_monomorphization(tcx)
@@ -1452,7 +1458,7 @@ fn should_encode_const(def_kind: DefKind) -> bool {
     }
 }
 
-impl<'a, 'tcx> EncodeContext<'a, 'tcx> {
+impl<'tcx> EncodeContext<'tcx> {
     fn encode_attrs(&mut self, def_id: LocalDefId) {
         let tcx = self.tcx;
         let mut state = AnalyzeAttrState {
@@ -1479,7 +1485,7 @@ impl<'a, 'tcx> EncodeContext<'a, 'tcx> {
     /// Writing to a field of `tables` should be as simple as
     /// `self.table_writer().field(index, tcx.get_field_value(index))`, even for complex structs
     /// that require encoding as `LazyValue`/`LazyArray` first.
-    fn table_writer(&mut self) -> super::TableWriter<'a, 'tcx, '_> {
+    fn table_writer(&mut self) -> super::TableWriter<'tcx, '_> {
         super::TableWriter { encoder: self }
     }
 
@@ -1689,9 +1695,9 @@ impl<'a, 'tcx> EncodeContext<'a, 'tcx> {
                     .type_alias_is_checked(local_id, tcx.type_alias_is_checked(def_id));
 
                 if tcx.type_alias_is_checked(def_id) {
-                    self.table_writer().args_known_to_outlive_alias_params(
+                    self.table_writer().live_args_for_alias_params(
                         local_id,
-                        tcx.args_known_to_outlive_alias_params(def_id),
+                        tcx.live_args_for_alias_params(def_id),
                     );
                 }
             }
@@ -1706,24 +1712,24 @@ impl<'a, 'tcx> EncodeContext<'a, 'tcx> {
                         tcx.explicit_implied_const_bounds(def_id).skip_binder(),
                     );
                 }
-                self.table_writer().args_known_to_outlive_alias_params(
-                    local_id,
-                    tcx.args_known_to_outlive_alias_params(def_id),
-                );
+                self.table_writer()
+                    .live_args_for_alias_params(local_id, tcx.live_args_for_alias_params(def_id));
+                self.table_writer()
+                    .captured_args_for_opaque(local_id, tcx.captured_args_for_opaque(def_id));
             }
             if let DefKind::AssocTy = def_kind {
                 let assoc_item = tcx.associated_item(def_id);
                 match assoc_item.container {
                     ty::AssocContainer::Trait => {
-                        self.table_writer().args_known_to_outlive_alias_params(
+                        self.table_writer().live_args_for_alias_params(
                             local_id,
-                            tcx.args_known_to_outlive_alias_params(def_id),
+                            tcx.live_args_for_alias_params(def_id),
                         );
                     }
                     ty::AssocContainer::InherentImpl => {
-                        self.table_writer().args_known_to_outlive_alias_params(
+                        self.table_writer().live_args_for_alias_params(
                             local_id,
-                            tcx.args_known_to_outlive_alias_params(def_id),
+                            tcx.live_args_for_alias_params(def_id),
                         );
                     }
                     ty::AssocContainer::TraitImpl(_) => {}
@@ -1952,21 +1958,21 @@ impl<'a, 'tcx> EncodeContext<'a, 'tcx> {
 
             debug!("EntryBuilder::encode_mir({:?})", def_id);
             if encode_opt {
-                self.table_writer().optimized_mir(def_id, tcx.optimized_mir(def_id));
+                let mir = tcx.optimized_mir(def_id);
+                self.table_writer().optimized_mir(def_id, mir);
 
                 self.table_writer()
                     .cross_crate_inlinable(def_id, tcx.cross_crate_inlinable(def_id));
+
+                // Normally we'd encode tcx.body_is_nounwind(def_id), but since the implementation
+                // of that query is so simple we can repeat its implementation here to generate
+                // fewer dep graph edges.
+                self.table_writer().body_is_nounwind(def_id, !mir.can_unwind());
 
                 self.table_writer().closure_saved_names_of_captured_variables(
                     def_id,
                     tcx.closure_saved_names_of_captured_variables(def_id),
                 );
-
-                if tcx.is_coroutine(def_id.to_def_id())
-                    && let Some(witnesses) = tcx.mir_coroutine_witnesses(def_id)
-                {
-                    self.table_writer().mir_coroutine_witnesses(def_id, witnesses);
-                }
             }
             let mut is_trivial = false;
             if encode_const {
@@ -2532,9 +2538,9 @@ pub struct EncodedMetadata {
     stub_metadata: Option<Vec<u8>>,
     // The path containing the metadata, to record as work product.
     path: Option<Box<Path>>,
-    // We need to carry MaybeTempDir to avoid deleting the temporary
+    // We need to carry TempDir to avoid deleting the temporary
     // directory while accessing the Mmap.
-    _temp_dir: Option<MaybeTempDir>,
+    _temp_dir: Option<TempDir>,
 }
 
 impl EncodedMetadata {
@@ -2542,7 +2548,7 @@ impl EncodedMetadata {
     pub fn from_path(
         path: PathBuf,
         stub_path: Option<PathBuf>,
-        temp_dir: Option<MaybeTempDir>,
+        temp_dir: Option<TempDir>,
     ) -> std::io::Result<Self> {
         let file = std::fs::File::open(&path)?;
         let file_metadata = file.metadata()?;
@@ -2620,8 +2626,7 @@ pub fn encode_metadata(tcx: TyCtxt<'_>, path: &Path, ref_path: Option<&Path>) {
     let dep_node = tcx.metadata_dep_node();
 
     // If the metadata dep-node is green, try to reuse the saved work product.
-    if tcx.dep_graph.is_fully_enabled()
-        && let incr_comp_session = tcx.incr_comp_session.unwrap()
+    if let Some(incr_comp_session) = tcx.incr_comp_session
         && let Some(old_incr_comp_session_dir) = &incr_comp_session.old_session_directory
         && let work_product_id =
             WorkProductId::from_cgu_name(WorkProduct::METADATA_WORKPRODUCT_CGU_NAME)
@@ -2631,7 +2636,11 @@ pub fn encode_metadata(tcx: TyCtxt<'_>, path: &Path, ref_path: Option<&Path>) {
         let saved_path = &work_product.saved_files[OutputType::Metadata.extension()];
         let source_file_in_incr_dir = &old_incr_comp_session_dir.join(saved_path);
         debug!("copying preexisting metadata from {source_file_in_incr_dir:?} to {path:?}");
-        match rustc_fs_util::link_or_copy(&source_file_in_incr_dir, path) {
+        match rustc_fs_util::link_or_copy(
+            &source_file_in_incr_dir,
+            path,
+            true, // allow_overwrite
+        ) {
             Ok(_) => {}
             Err(err) => tcx.dcx().emit_fatal(FailCreateFileEncoder { err }),
         };
@@ -2717,10 +2726,24 @@ pub fn encode_metadata(tcx: TyCtxt<'_>, path: &Path, ref_path: Option<&Path>) {
     }
 }
 
+fn upstream_crates(tcx: TyCtxt<'_>) -> Vec<(StableCrateId, Svh)> {
+    let mut upstream_crates: Vec<_> = tcx
+        .crates(())
+        .iter()
+        .map(|&cnum| {
+            let stable_crate_id = tcx.stable_crate_id(cnum);
+            let hash = tcx.crate_hash(cnum);
+            (stable_crate_id, hash)
+        })
+        .collect();
+    upstream_crates.sort_unstable_by_key(|&(stable_crate_id, _)| stable_crate_id);
+    upstream_crates
+}
+
 fn with_encode_metadata_header(
     tcx: TyCtxt<'_>,
     path: &Path,
-    f: impl FnOnce(&mut EncodeContext<'_, '_>) -> (usize, usize),
+    f: impl FnOnce(&mut EncodeContext<'_>) -> (usize, usize),
 ) {
     // By default the crate hash (SVH) is computed from the bytes of the encoded metadata,
     // Under `-Z metadata-crate-hash=no` the SVH comes from the legacy `crate_hash` query instead and
@@ -2735,25 +2758,26 @@ fn with_encode_metadata_header(
         // Fold in inputs that are not part of the encoded metadata bytes, reduced to a single
         // fingerprint via the stable hasher and then mixed into the byte digest.
         let hir_body_hash = compute_hir_hash(tcx);
+        let upstream_crates = upstream_crates(tcx);
         let supplement: Fingerprint = tcx.with_stable_hashing_context(|mut hcx| {
             let mut hasher = StableHasher::new();
             // Add dep_tracking_hash to ensure the SVH changes when any tracked flag changes.
             tcx.sess.opts.dep_tracking_hash(true).stable_hash(&mut hcx, &mut hasher);
             // Add HIR hash for untracked elements, e.g. DefKind::GlobalAsm.
             hir_body_hash.stable_hash(&mut hcx, &mut hasher);
+            // Ensure that all dependencies are included in the hash.
+            upstream_crates.stable_hash(&mut hcx, &mut hasher);
+
             hasher.finish()
         });
         metadata_hasher.lock().unwrap().write(&supplement.to_le_bytes());
     }
 
-    // Feed every flushed byte into `metadata_hasher` so the SVH covers the entire encoded metadata.
-    let mut flush_strategy = {
-        let metadata_hasher = Arc::clone(&metadata_hasher);
-        move |bytes: &[u8]| metadata_hasher.lock().unwrap().write(bytes)
-    };
-
     let mut encoder = if metadata_crate_hash {
-        FileEncoder::with_flush_strategy(path, &mut flush_strategy)
+        // Feed every flushed byte into `metadata_hasher` so the SVH covers the entire encoded metadata.
+        let metadata_hasher = Arc::clone(&metadata_hasher);
+        let flush_strategy = move |bytes: &[u8]| metadata_hasher.lock().unwrap().write(bytes);
+        FileEncoder::with_flush_strategy(path, Box::new(flush_strategy))
     } else {
         FileEncoder::new(path)
     }
@@ -2933,18 +2957,40 @@ pub fn rendered_const<'tcx>(tcx: TyCtxt<'tcx>, body: &hir::Body<'_>, def_id: Loc
         }
     }
 
+    // For non-macro literals, we avoid invoking the pretty-printer and use the source snippet
+    // instead to preserve certain stylistic choices the user likely made for the sake of
+    // legibility, like:
+    //
+    // * hexadecimal notation
+    // * underscores
+    // * character escapes
+    //
+    // However, for certain literal-producing macros (i.e. `include_bytes`),
+    // emitting a source snippet is clearer.
+    //
+    // FIXME: This passes through `-/*spacer*/0` verbatim.
+    fn use_snippet_for_literal(tcx: TyCtxt<'_>, expr: &hir::Expr<'_>) -> bool {
+        if !expr.span.from_expansion() {
+            return true;
+        }
+        let Some(def_id) = expr.span.ctxt().outer_expn_data().macro_def_id else {
+            return false;
+        };
+        if tcx.is_diagnostic_item(sym::include_bytes_macro, def_id)
+            && let hir::ExprKind::Lit(lit) = expr.kind
+            && let ast::LitKind::ByteStr(bytes, _) = lit.node
+            && let bytes = bytes.as_byte_str()
+            && (bytes.len() > 64 || str::from_utf8(bytes).is_err())
+        {
+            true
+        } else {
+            false
+        }
+    }
+
     match classify(value) {
-        // For non-macro literals, we avoid invoking the pretty-printer and use the source snippet
-        // instead to preserve certain stylistic choices the user likely made for the sake of
-        // legibility, like:
-        //
-        // * hexadecimal notation
-        // * underscores
-        // * character escapes
-        //
-        // FIXME: This passes through `-/*spacer*/0` verbatim.
         Literal
-            if !value.span.from_expansion()
+            if use_snippet_for_literal(tcx, value)
                 && let Ok(snippet) = tcx.sess.source_map().span_to_snippet(value.span) =>
         {
             snippet

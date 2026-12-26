@@ -132,7 +132,7 @@ LL | |
 LL | |         Some(v) => v,
 LL | |         None => return None,
 LL | |     };
-   | |_____^ help: try instead: `&Some(String::new())?`
+   | |_____^ help: try instead: `Some(String::new()).as_ref()?`
 
 error: this `match` expression can be replaced with `?`
   --> tests/ui/question_mark.rs:170:5
@@ -168,11 +168,9 @@ LL | |     };
    |
 help: try instead
    |
-LL ~     {
-LL +         let val = f()?;
-LL +         println!("{val}");
-LL +         val
-LL ~     };
+LL ~     let val = f()?;
+LL +     println!("{val}");
+LL ~     val;
    |
 
 error: this block may be rewritten with the `?` operator
@@ -492,10 +490,8 @@ LL | |     }
    |
 help: try instead
    |
-LL ~     {
-LL +         let n = v?;
-LL +         if n > 10 { Some(42) } else { None }
-LL +     }
+LL ~     let n = v?;
+LL +     if n > 10 { Some(42) } else { None }
    |
 
 error: this `match` expression can be replaced with `?`
@@ -510,11 +506,226 @@ LL | |     }
    |
 help: try instead
    |
-LL ~     {
-LL +         let x = opt?;
-LL +         (a, b) = x
-LL +     }
+LL ~     let x = opt?;
+LL +     (a, b) = x;
    |
 
-error: aborting due to 47 previous errors
+error: this `match` expression can be replaced with `?`
+  --> tests/ui/question_mark.rs:728:17
+   |
+LL |           let s = match *opt {
+   |  _________________^
+LL | |
+LL | |             None => return None,
+LL | |             Some(ref s) => s,
+LL | |         };
+   | |_________^ help: try instead: `opt.as_ref()?`
+
+error: this `match` expression can be replaced with `?`
+  --> tests/ui/question_mark.rs:737:17
+   |
+LL |           let s = match *opt {
+   |  _________________^
+LL | |
+LL | |             None => return None,
+LL | |             Some(ref mut s) => s,
+LL | |         };
+   | |_________^ help: try instead: `opt.as_mut()?`
+
+error: this `match` expression can be replaced with `?`
+  --> tests/ui/question_mark.rs:746:17
+   |
+LL |           let s = match *(opt as &Option<String>) {
+   |  _________________^
+LL | |
+LL | |             None => return None,
+LL | |             Some(ref s) => s,
+LL | |         };
+   | |_________^ help: try instead: `(opt as &Option<String>).as_ref()?`
+
+error: this `match` expression can be replaced with `?`
+  --> tests/ui/question_mark.rs:756:17
+   |
+LL |           let s = match **boxed_opt {
+   |  _________________^
+LL | |
+LL | |             None => return None,
+LL | |             Some(ref s) => s,
+LL | |         };
+   | |_________^ help: try instead: `(**boxed_opt).as_ref()?`
+
+error: this `match` expression can be replaced with `?`
+  --> tests/ui/question_mark.rs:775:17
+   |
+LL |           let s = match *res {
+   |  _________________^
+LL | |
+LL | |             Ok(ref s) => s,
+LL | |             Err(ref e) => return Err(e),
+LL | |         };
+   | |_________^ help: try instead: `res.as_ref()?`
+
+error: this `match` expression can be replaced with `?`
+  --> tests/ui/question_mark.rs:809:21
+   |
+LL |               let l = match &self.opt {
+   |  _____________________^
+LL | |
+LL | |                 None => return None,
+LL | |                 Some(l) => l,
+LL | |             };
+   | |_____________^ help: try instead: `self.opt.as_ref()?`
+
+error: this `match` expression can be replaced with `?`
+  --> tests/ui/question_mark.rs:818:21
+   |
+LL |               let l = match &mut self.opt {
+   |  _____________________^
+LL | |
+LL | |                 None => return None,
+LL | |                 Some(l) => l,
+LL | |             };
+   | |_____________^ help: try instead: `self.opt.as_mut()?`
+
+error: this `match` expression can be replaced with `?`
+  --> tests/ui/question_mark.rs:827:21
+   |
+LL |               let l = match &self.res {
+   |  _____________________^
+LL | |
+LL | |                 Ok(s) => s,
+LL | |                 Err(e) => return Err(e),
+LL | |             };
+   | |_____________^ help: try instead: `self.res.as_ref()?`
+
+error: this `match` expression can be replaced with `?`
+  --> tests/ui/question_mark.rs:846:21
+   |
+LL |               let l = match &mut self.res {
+   |  _____________________^
+LL | |
+LL | |                 Ok(s) => s,
+LL | |                 Err(e) => return Err(e),
+LL | |             };
+   | |_____________^ help: try instead: `self.res.as_mut()?`
+
+error: this block may be rewritten with the `?` operator
+  --> tests/ui/question_mark.rs:858:5
+   |
+LL | /     if let Some(w) = Some(1) { todo!() } else {
+LL | |
+LL | |         return None;
+LL | |     }
+   | |_____^
+   |
+help: replace it with
+   |
+LL ~     let w = Some(1)?;
+LL +     todo!();
+   |
+
+error: this block may be rewritten with the `?` operator
+  --> tests/ui/question_mark.rs:863:5
+   |
+LL | /     if let Some(x) = Some(1) {
+LL | |
+LL | |         todo!()
+LL | |     } else {
+LL | |         return None;
+LL | |     }
+   | |_____^
+   |
+help: replace it with
+   |
+LL ~     let x = Some(1)?;
+LL +
+LL +     todo!();
+   |
+
+error: this block may be rewritten with the `?` operator
+  --> tests/ui/question_mark.rs:870:9
+   |
+LL |       _ = if let Some(y) = Some(1) {
+   |  _________^
+LL | |
+LL | |         println!("{y}");
+LL | |         todo!()
+LL | |     } else {
+LL | |         return None;
+LL | |     };
+   | |_____^
+   |
+help: replace it with
+   |
+LL ~     _ = {
+LL +         let y = Some(1)?;
+LL +
+LL +         println!("{y}");
+LL +         todo!()
+LL ~     };
+   |
+
+error: this block may be rewritten with the `?` operator
+  --> tests/ui/question_mark.rs:878:5
+   |
+LL | /     if let Some(x) = Some(1) {
+LL | |
+LL | |         let x = x + 1;
+LL | |         todo!()
+LL | |     } else {
+LL | |         return None;
+LL | |     };
+   | |_____^
+   |
+help: replace it with
+   |
+LL ~     let x = Some(1)?;
+LL +
+LL +     let x = x + 1;
+LL ~     todo!();
+   |
+
+error: this block may be rewritten with the `?` operator
+  --> tests/ui/question_mark.rs:887:5
+   |
+LL | /     if let Some(x) = Some(1) {
+LL | |
+LL | |         todo!()
+LL | |     } else {
+LL | |         return None;
+LL | |     };
+   | |_____^
+   |
+help: replace it with
+   |
+LL ~     {
+LL +         let x = Some(1)?;
+LL +
+LL +         todo!()
+LL ~     };
+   |
+
+error: this block may be rewritten with the `?` operator
+  --> tests/ui/question_mark.rs:895:5
+   |
+LL | /     if let Some(y) = Some(1) {
+LL | |
+LL | |         let x = y + 1;
+LL | |         println!("{x}");
+LL | |     } else {
+LL | |         return None;
+LL | |     };
+   | |_____^
+   |
+help: replace it with
+   |
+LL ~     {
+LL +         let y = Some(1)?;
+LL +
+LL +         let x = y + 1;
+LL +         println!("{x}");
+LL ~     };
+   |
+
+error: aborting due to 62 previous errors
 

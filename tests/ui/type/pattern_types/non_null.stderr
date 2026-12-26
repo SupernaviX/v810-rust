@@ -25,7 +25,7 @@ error: layout_of(pattern_type!(*const T is !null)) = Layout {
            },
            max_repr_align: None,
            unadjusted_abi_align: Align(8 bytes),
-           repr_c: false,
+           trivial_abi: false,
            randomization_seed: $SEED,
        }
   --> $DIR/non_null.rs:11:1
@@ -59,20 +59,12 @@ error: layout_of(Option<pattern_type!(*const () is !null)>) = Layout {
                tag_field: 0,
                variants: [
                    VariantLayout {
-                       size: Size(0 bytes),
-                       backend_repr: Memory {
-                           sized: true,
-                       },
                        field_offsets: [],
                        fields_in_memory_order: [],
                        largest_niche: None,
                        uninhabited: false,
                    },
                    VariantLayout {
-                       size: Size(8 bytes),
-                       backend_repr: Scalar(
-                           pointer is 1..=18446744073709551615,
-                       ),
                        field_offsets: [
                            Size(0 bytes),
                        ],
@@ -92,7 +84,7 @@ error: layout_of(Option<pattern_type!(*const () is !null)>) = Layout {
            },
            max_repr_align: None,
            unadjusted_abi_align: Align(8 bytes),
-           repr_c: false,
+           trivial_abi: false,
            randomization_seed: $SEED,
        }
   --> $DIR/non_null.rs:14:1
@@ -129,7 +121,7 @@ error: layout_of(pattern_type!(*const [u8] is !null)) = Layout {
            },
            max_repr_align: None,
            unadjusted_abi_align: Align(8 bytes),
-           repr_c: false,
+           trivial_abi: false,
            randomization_seed: $SEED,
        }
   --> $DIR/non_null.rs:17:1

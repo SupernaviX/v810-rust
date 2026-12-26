@@ -260,7 +260,7 @@ enum Value<'a, 'tcx> {
         base: AddressBase,
         // We do not use a plain `Place` as we want to be able to reason about indices.
         // This does not contain any `Deref` projection.
-        projection: &'a [ProjectionElem<VnIndex, Ty<'tcx>>],
+        projection: &'a [ProjectionElem<'tcx, VnIndex, Ty<'tcx>>],
         kind: AddressKind,
         /// Give each borrow and pointer a different provenance, so we don't merge them.
         provenance: VnOpaque,
@@ -268,7 +268,7 @@ enum Value<'a, 'tcx> {
 
     // Extractions.
     /// This is the *value* obtained by projecting another value.
-    Projection(VnIndex, ProjectionElem<VnIndex, ()>),
+    Projection(VnIndex, ProjectionElem<'tcx, VnIndex, ()>),
     /// Discriminant of the given value.
     Discriminant(VnIndex),
 
@@ -797,7 +797,7 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
     fn dereference_address(
         &mut self,
         base: AddressBase,
-        projection: &[ProjectionElem<VnIndex, Ty<'tcx>>],
+        projection: &[ProjectionElem<'tcx, VnIndex, Ty<'tcx>>],
     ) -> Option<VnIndex> {
         let (mut place_ty, mut value) = match base {
             // The base is a local, so we take the local's value and project from it.
@@ -823,7 +823,7 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
         &mut self,
         place_ty: PlaceTy<'tcx>,
         value: VnIndex,
-        proj: ProjectionElem<VnIndex, Ty<'tcx>>,
+        proj: ProjectionElem<'tcx, VnIndex, Ty<'tcx>>,
     ) -> Option<(PlaceTy<'tcx>, VnIndex)> {
         let projection_ty = place_ty.projection_ty(self.tcx, proj);
         let proj = match proj {
@@ -919,6 +919,10 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
             }
             ProjectionElem::OpaqueCast(_) => ProjectionElem::OpaqueCast(()),
             ProjectionElem::UnwrapUnsafeBinder(_) => ProjectionElem::UnwrapUnsafeBinder(()),
+            ProjectionElem::Wrap(kind) => ProjectionElem::Wrap(kind),
+
+            // FIXME(scrabsha):
+            ProjectionElem::View(_) => unimplemented!(),
         };
 
         let value = self.insert(projection_ty.ty, Value::Projection(value, proj));
@@ -1146,7 +1150,7 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
     fn try_as_place_elem(
         &mut self,
         ty: Ty<'tcx>,
-        proj: ProjectionElem<VnIndex, ()>,
+        proj: ProjectionElem<'tcx, VnIndex, ()>,
         loc: Location,
     ) -> Option<PlaceElem<'tcx>> {
         proj.try_map(
@@ -1333,7 +1337,7 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
                         && let Some(to) = self.ty(arg_index).builtin_deref(true)
                         && let ty::Slice(..) = to.kind() =>
                     {
-                        return Some(self.insert_constant(Const::Ty(self.tcx.types.usize, *len)));
+                        return Some(self.insert_constant(Const::Ty(self.tcx.types.usize, len)));
                     }
 
                     // `&mut *p`, `&raw *p`, etc don't change metadata.
@@ -1373,7 +1377,7 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
             ) if let ty::Slice(..) = arg_ty.builtin_deref(true).unwrap().kind()
                 && let ty::Array(_, len) = self.ty(inner).builtin_deref(true).unwrap().kind() =>
             {
-                return Some(self.insert_constant(Const::Ty(self.tcx.types.usize, *len)));
+                return Some(self.insert_constant(Const::Ty(self.tcx.types.usize, len)));
             }
             _ => Value::UnaryOp(op, arg_index),
         };
@@ -1728,7 +1732,7 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
                     fields.iter().any(|field| ty_may_have_ref_inner(tcx, field, depth))
                 }
                 ty::Pat(ty, _) | ty::Slice(ty) | ty::Array(ty, _) => {
-                    ty_may_have_ref_inner(tcx, *ty, depth)
+                    ty_may_have_ref_inner(tcx, ty, depth)
                 }
                 ty::Adt(adt_def, args) => {
                     adt_def.has_param()
@@ -1736,7 +1740,7 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
                         || adt_def.all_fields().any(|field| {
                             ty_may_have_ref_inner(
                                 tcx,
-                                field.ty(tcx, *args).skip_normalization(),
+                                field.ty(tcx, args).skip_normalization(),
                                 depth,
                             )
                         })
@@ -1853,7 +1857,7 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
             && adt.repr().transparent()
             && let [single_field] = adt.non_enum_variant().fields.raw.as_slice()
         {
-            Some((FieldIdx::ZERO, single_field.ty(self.tcx, *args).skip_norm_wip()))
+            Some((FieldIdx::ZERO, single_field.ty(self.tcx, args).skip_norm_wip()))
         } else {
             None
         }
@@ -1946,7 +1950,7 @@ fn op_to_prop_const<'tcx>(
     // If this constant is already represented as an `Allocation`,
     // try putting it into global memory to return it.
     if let Either::Left(mplace) = op.as_mplace_or_imm() {
-        let (alloc_id, offset, _) = ecx.ptr_try_get_alloc_id(mplace.ptr(), 0).ok()?;
+        let (alloc_id, offset, _) = ecx.ptr_try_get_alloc_id(mplace.ptr()).ok()?;
 
         // Do not try interning a value that contains provenance.
         // Due to https://github.com/rust-lang/rust/issues/128775, doing so could lead to bugs.
@@ -2174,7 +2178,7 @@ impl<'a, 'tcx> MutVisitor<'tcx> for StorageRemover<'a, 'tcx> {
             StatementKind::StorageLive(l) | StatementKind::StorageDead(l)
                 if self.storage_to_remove.contains(l) =>
             {
-                stmt.make_nop(true)
+                stmt.make_nop()
             }
             _ => self.super_statement(stmt, loc),
         }

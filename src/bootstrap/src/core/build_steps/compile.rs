@@ -38,7 +38,7 @@ use crate::utils::build_stamp;
 use crate::utils::build_stamp::BuildStamp;
 use crate::utils::exec::command;
 use crate::utils::helpers::{
-    self, exe, get_clang_cl_resource_dir, is_debug_info, is_dylib, symlink_dir, t, up_to_date,
+    self, exe, get_clang_cl_resource_dir, is_debug_info, is_dylib, symlink_dir, t,
 };
 use crate::{debug, trace};
 
@@ -195,23 +195,21 @@ impl CommandLineStep for Std {
             return None;
         }
 
-        if builder.config.keep_stage.contains(&build_compiler.stage)
-            || builder.config.keep_stage_std.contains(&build_compiler.stage)
+        // Reuse std for `--keep-stage` and `--keep-stage-std` if it was built before, otherwise build it.
+        if (builder.config.keep_stage.contains(&build_compiler.stage)
+            || builder.config.keep_stage_std.contains(&build_compiler.stage))
+            && build_stamp::libstd_stamp(builder, build_compiler, target).path().exists()
         {
             trace!(keep_stage = ?builder.config.keep_stage);
             trace!(keep_stage_std = ?builder.config.keep_stage_std);
 
             builder.info("WARNING: Using a potentially old libstd. This may not behave well.");
 
-            builder.ensure(StartupObjects { compiler: build_compiler, target });
-
             self.copy_extra_objects(builder, &build_compiler, target);
 
             builder.ensure(StdLink::from_std(self, build_compiler));
             return Some(build_stamp::libstd_stamp(builder, build_compiler, target));
         }
-
-        let mut target_deps = builder.ensure(StartupObjects { compiler: build_compiler, target });
 
         // Stage of the stdlib that we're building
         let stage = build_compiler.stage;
@@ -242,7 +240,7 @@ impl CommandLineStep for Std {
             return stage_1_stamp;
         }
 
-        target_deps.extend(self.copy_extra_objects(builder, &build_compiler, target));
+        let target_deps = self.copy_extra_objects(builder, &build_compiler, target);
 
         // We build a sysroot for mir-opt tests using the same trick that Miri does: A check build
         // with -Zalways-encode-mir. This frees us from the need to have a target linker, and the
@@ -353,7 +351,7 @@ fn copy_third_party_objects(
         target_deps.extend(
             copy_sanitizers(builder, compiler, target)
                 .into_iter()
-                .map(|d| (d, DependencyType::Target)),
+                .map(|d| (d, DependencyType::Target { proc_macro: false })),
         );
     }
 
@@ -366,7 +364,7 @@ fn copy_third_party_objects(
     {
         let libunwind_path =
             copy_llvm_libunwind(builder, target, &builder.sysroot_target_libdir(*compiler, target));
-        target_deps.push((libunwind_path, DependencyType::Target));
+        target_deps.push((libunwind_path, DependencyType::Target { proc_macro: false }));
     }
 
     target_deps
@@ -465,6 +463,19 @@ fn copy_self_contained_objects(
             let dst = libdir_self_contained.join(obj);
             builder.copy_link(&src, &dst, FileType::NativeLibrary);
             target_deps.push((dst, DependencyType::TargetSelfContained));
+        }
+    } else if target.ends_with("-qtee")
+        && let Some(srcdir) = builder.qtee_libdir(target)
+    {
+        for &obj in &["applib.lib", "common_applib.o", "libcmnlib.so"] {
+            copy_and_stamp(
+                builder,
+                &libdir_self_contained,
+                &srcdir,
+                obj,
+                &mut target_deps,
+                DependencyType::TargetSelfContained,
+            );
         }
     }
 
@@ -881,76 +892,6 @@ fn apple_darwin_sign_file(builder: &Builder<'_>, file_path: &Path) {
         .arg("-")
         .arg(file_path)
         .run(builder);
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct StartupObjects {
-    pub compiler: Compiler,
-    pub target: TargetSelection,
-}
-
-impl CommandLineStep for StartupObjects {
-    type Output = Vec<(PathBuf, DependencyType)>;
-
-    fn should_run(run: ShouldRun<'_>) -> ShouldRun<'_> {
-        run.path("library/rtstartup")
-    }
-
-    fn make_run(run: RunConfig<'_>) {
-        run.builder.ensure(StartupObjects {
-            compiler: run.builder.compiler(run.builder.top_stage, run.build_triple()),
-            target: run.target,
-        });
-    }
-
-    /// Builds and prepare startup objects like rsbegin.o and rsend.o
-    ///
-    /// These are primarily used on Windows right now for linking executables/dlls.
-    /// They don't require any library support as they're just plain old object
-    /// files, so we just use the nightly snapshot compiler to always build them (as
-    /// no other compilers are guaranteed to be available).
-    fn run(self, builder: &Builder<'_>) -> Vec<(PathBuf, DependencyType)> {
-        let for_compiler = self.compiler;
-        let target = self.target;
-        // Even though no longer necessary on x86_64, they are kept for now to
-        // avoid potential issues in downstream crates.
-        if !target.is_windows_gnu() {
-            return vec![];
-        }
-
-        let mut target_deps = vec![];
-
-        let src_dir = &builder.src.join("library").join("rtstartup");
-        let dst_dir = &builder.native_dir(target).join("rtstartup");
-        let sysroot_dir = &builder.sysroot_target_libdir(for_compiler, target);
-        t!(fs::create_dir_all(dst_dir));
-
-        for file in &["rsbegin", "rsend"] {
-            let src_file = &src_dir.join(file.to_string() + ".rs");
-            let dst_file = &dst_dir.join(file.to_string() + ".o");
-            if !up_to_date(src_file, dst_file) {
-                let mut cmd = command(&builder.initial_rustc);
-                cmd.env("RUSTC_BOOTSTRAP", "1");
-                if !builder.local_rebuild {
-                    // a local_rebuild compiler already has stage1 features
-                    cmd.arg("--cfg").arg("bootstrap");
-                }
-                cmd.arg("--target")
-                    .arg(target.rustc_target_arg())
-                    .arg("--emit=obj")
-                    .arg("-o")
-                    .arg(dst_file)
-                    .arg(src_file)
-                    .run(builder);
-            }
-
-            let obj = sysroot_dir.join((*file).to_string() + ".o");
-            builder.copy_link(dst_file, &obj, FileType::NativeLibrary);
-            target_deps.push((obj, DependencyType::Target));
-        }
-
-        target_deps
-    }
 }
 
 fn cp_rustc_component_to_ci_sysroot(builder: &Builder<'_>, sysroot: &Path, contents: Vec<String>) {
@@ -1371,9 +1312,8 @@ fn rustc_cargo_env(builder: &Builder<'_>, cargo: &mut Cargo, target: TargetSelec
 
     let nightly = builder.config.channel == "nightly" || builder.config.channel == "dev";
     if nightly {
-        // We want to enable Polonius Alpha and Next Trait Solver by default on nighty
+        // We want to enable Polonius Alpha by default on nighty
         cargo.env("CFG_DEFAULT_POLONIUS_NEXT", "1");
-        cargo.env("CFG_DEFAULT_NEXT_SOLVER_GLOBALLY", "1");
         // Enable 2 threads for the parallel frontend by default on nightly
         cargo.env("CFG_DEFAULT_FRONTEND_JOBS", "2");
     }
@@ -2363,12 +2303,12 @@ impl CommandLineStep for Assemble {
         let proc_macros = builder
             .read_stamp_file(&stamp)
             .into_iter()
-            .filter_map(|(path, dependency_type)| {
-                if dependency_type == DependencyType::Host {
+            .filter_map(|(path, dependency_type)| match dependency_type {
+                DependencyType::HostProcMacro | DependencyType::Target { proc_macro: true } => {
                     Some(path.file_name().unwrap().to_owned().into_string().unwrap())
-                } else {
-                    None
                 }
+                DependencyType::Target { proc_macro: false }
+                | DependencyType::TargetSelfContained => None,
             })
             .collect::<HashSet<_>>();
 
@@ -2616,7 +2556,7 @@ pub fn add_to_sysroot(
     for (path, dependency_type) in builder.read_stamp_file(stamp) {
         let filename = path.file_name().unwrap().to_str().unwrap();
         let dst = match dependency_type {
-            DependencyType::Host => {
+            DependencyType::HostProcMacro => {
                 if sysroot_dst == sysroot_host_dst {
                     // Only insert the part before the . to deduplicate different files for the same crate.
                     // For example foo-1234.dll and foo-1234.dll.lib.
@@ -2625,7 +2565,7 @@ pub fn add_to_sysroot(
 
                 sysroot_host_dst
             }
-            DependencyType::Target => {
+            DependencyType::Target { .. } => {
                 // Only insert the part before the . to deduplicate different files for the same crate.
                 // For example foo-1234.dll and foo-1234.dll.lib.
                 crates.insert(filename.split_once('.').unwrap().0.to_owned(), path.clone());
@@ -2739,17 +2679,19 @@ pub fn run_cargo(
 
             let filename = Path::new(&*filename);
 
+            let is_proc_macro = crate_types.iter().any(|t| t == "proc-macro");
+
             // If this was an output file in the "host dir" we don't actually
             // worry about it, it's not relevant for us
             if filename.starts_with(&host_root_dir) {
                 // Unless it's a proc macro used in the compiler
-                if crate_types.iter().any(|t| t == "proc-macro") {
+                if is_proc_macro {
                     // Cargo will compile proc-macros that are part of the rustc workspace twice.
                     // Once as libmacro-hash.so as build dependency and once as libmacro.so as
                     // output artifact. Only keep the former to avoid ambiguity when trying to use
                     // the proc macro from the sysroot.
                     if filename.file_name().unwrap().to_str().unwrap().contains("-") {
-                        deps.push((filename.to_path_buf(), DependencyType::Host));
+                        deps.push((filename.to_path_buf(), DependencyType::HostProcMacro));
                     }
                 }
                 continue;
@@ -2758,7 +2700,10 @@ pub fn run_cargo(
             // If this was output in the `deps` dir then this is a precise file
             // name (hash included) so we start tracking it.
             if filename.starts_with(&target_build_dir) {
-                deps.push((filename.to_path_buf(), DependencyType::Target));
+                deps.push((
+                    filename.to_path_buf(),
+                    DependencyType::Target { proc_macro: is_proc_macro },
+                ));
                 continue;
             }
 
@@ -2778,7 +2723,7 @@ pub fn run_cargo(
             let file_stem = parts.next().unwrap().to_owned();
             let extension = parts.next().unwrap().to_owned();
 
-            toplevel.push((file_stem, extension, expected_len));
+            toplevel.push((file_stem, extension, expected_len, is_proc_macro));
         }
     });
 
@@ -2806,7 +2751,7 @@ pub fn run_cargo(
         .flat_map(|e| read_dir(&e.path()))
         .map(|e| (e.path(), e.file_name().into_string().unwrap(), t!(e.metadata())))
         .collect::<Vec<_>>();
-    for (prefix, extension, expected_len) in toplevel {
+    for (prefix, extension, expected_len, is_proc_macro) in toplevel {
         let candidates = contents.iter().filter(|&(_, filename, meta)| {
             meta.len() == expected_len
                 && filename
@@ -2825,10 +2770,10 @@ pub fn run_cargo(
             let candidate = format!("{path_to_add}.lib");
             let candidate = PathBuf::from(candidate);
             if candidate.exists() {
-                deps.push((candidate, DependencyType::Target));
+                deps.push((candidate, DependencyType::Target { proc_macro: is_proc_macro }));
             }
         }
-        deps.push((path_to_add.into(), DependencyType::Target));
+        deps.push((path_to_add.into(), DependencyType::Target { proc_macro: is_proc_macro }));
     }
 
     deps.extend(additional_target_deps);
@@ -2836,8 +2781,9 @@ pub fn run_cargo(
     let mut new_contents = Vec::new();
     for (dep, dependency_type) in deps.iter() {
         new_contents.extend(match *dependency_type {
-            DependencyType::Host => b"h",
-            DependencyType::Target => b"t",
+            DependencyType::HostProcMacro => b"h",
+            DependencyType::Target { proc_macro: false } => b"t",
+            DependencyType::Target { proc_macro: true } => b"p",
             DependencyType::TargetSelfContained => b"s",
         });
         new_contents.extend(dep.to_str().unwrap().as_bytes());

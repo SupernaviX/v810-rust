@@ -105,34 +105,31 @@ fn stable_hash_discriminant(s: &mut synstructure::Structure<'_>) -> proc_macro2:
             // If this enum has no variants (and is therefore uninhabited),
             // matching on `self` will cause the compiler to realise that all
             // subsequent code is unreachable, triggering unhelpful warnings.
-            if n_variants == 0 {
-                return quote! {};
-            }
+
+            let discr_ty = match n_variants {
+                0 => return quote! {},
+                ..=256 => "u8",
+                ..=65536 => "u16",
+                _ => panic!(
+                    "deriving StableHash for an enum with more than 65536 variants is unsupported (was: {n_variants})"
+                ),
+            };
+
+            let discr_ty = proc_macro2::Ident::new(discr_ty, proc_macro2::Span::mixed_site());
 
             let mut match_arms = proc_macro2::TokenStream::new();
-
-            // Use a u8 discriminant, as it's measurably faster than usize.
-            // If support for larger enums is needed, take care to still use u8
-            // when possible, to avoid regressions.
-            assert!(
-                n_variants <= 256,
-                "deriving StableHash for an enum with more than 256 variants is unsupported \
-                (was: {n_variants})"
-            );
-            for (discriminant, variant) in (0u8..).zip(s.variants()) {
+            for (discriminant, variant) in s.variants().iter().enumerate() {
+                let discriminant = proc_macro2::Literal::usize_unsuffixed(discriminant);
                 let pat = variant.pat();
-
-                quote! {
-                    #pat => #discriminant.stable_hash(__hcx, __hasher),
-                }
-                .to_tokens(&mut match_arms);
+                quote! { #pat => #discriminant, }.to_tokens(&mut match_arms);
             }
 
-            quote! {
-                match *self {
+            quote! {{
+                let discr: #discr_ty = match *self {
                     #match_arms
-                }
-            }
+                };
+                discr.stable_hash(__hcx, __hasher)
+            }}
         }
         syn::Data::Struct(_) => quote! {},
         syn::Data::Union(_) => panic!("cannot derive on union"),

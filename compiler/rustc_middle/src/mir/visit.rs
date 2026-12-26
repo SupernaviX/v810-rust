@@ -156,7 +156,7 @@ macro_rules! make_mir_visitor {
                 &mut self,
                 place: & $($mutability)? Place<'tcx>,
                 variance: $(& $mutability)? ty::Variance,
-                user_ty: & $($mutability)? UserTypeProjection,
+                user_ty: & $($mutability)? UserTypeProjection<'tcx>,
                 location: Location,
             ) {
                 self.super_ascribe_user_ty(place, variance, user_ty, location);
@@ -223,7 +223,7 @@ macro_rules! make_mir_visitor {
 
             fn visit_user_type_projection(
                 &mut self,
-                ty: & $($mutability)? UserTypeProjection,
+                ty: & $($mutability)? UserTypeProjection<'tcx>,
             ) {
                 self.super_user_type_projection(ty);
             }
@@ -316,9 +316,7 @@ macro_rules! make_mir_visitor {
                 for debuginfo in after_last_stmt_debuginfos as & $($mutability)? [_] {
                     self.visit_statement_debuginfo(debuginfo, location);
                 }
-                if let Some(terminator) = terminator {
-                    self.visit_terminator(terminator, location);
-                }
+                self.visit_terminator(terminator, location);
             }
 
             fn super_source_scope_data(
@@ -363,6 +361,8 @@ macro_rules! make_mir_visitor {
                         | ty::InstanceKind::Shim(ty::ShimKind::DropGlue(_def_id, Some(ty)))
                         | ty::InstanceKind::Shim(ty::ShimKind::Clone(_def_id, ty))
                         | ty::InstanceKind::Shim(ty::ShimKind::FnAddrAsPtr(_def_id, ty))
+                        | ty::InstanceKind::Shim(ty::ShimKind::FnStaticInstance(_def_id, ty))
+                        | ty::InstanceKind::Shim(ty::ShimKind::FnStaticAsPtr(_def_id, ty))
                         | ty::InstanceKind::Shim(ty::ShimKind::FnPtrFromPtr(_def_id, ty))
                         | ty::InstanceKind::Shim(ty::ShimKind::AsyncDropGlue(_def_id, ty))
                         | ty::InstanceKind::Shim(ty::ShimKind::AsyncDropGlueCtor(_def_id, ty)) => {
@@ -387,24 +387,22 @@ macro_rules! make_mir_visitor {
                 location: Location
             ) {
                 match stmt_debuginfo {
-                    StmtDebugInfo::AssignRef(local, place) => {
-                        self.visit_local(
-                            $(& $mutability)? *local,
-                            PlaceContext::NonUse(NonUseContext::VarDebugInfo),
-                            location
-                        );
+                    StmtDebugInfo::DeadAssign((dest, rval)) => {
                         self.visit_place(
-                            place,
+                            dest,
                             PlaceContext::NonUse(NonUseContext::VarDebugInfo),
                             location
                         );
-                    },
-                    StmtDebugInfo::InvalidAssign(local) => {
-                        self.visit_local(
-                            $(& $mutability)? *local,
-                            PlaceContext::NonUse(NonUseContext::VarDebugInfo),
-                            location
-                        );
+                        match rval {
+                            DeadRvalue::Ref(place) => {
+                                self.visit_place(
+                                    place,
+                                    PlaceContext::NonUse(NonUseContext::VarDebugInfo),
+                                    location
+                                );
+                            }
+                            DeadRvalue::Unknown => {}
+                        }
                     }
                 }
             }
@@ -442,6 +440,13 @@ macro_rules! make_mir_visitor {
                         self.visit_local(
                             $(& $mutability)? *local,
                             PlaceContext::NonUse(NonUseContext::StorageLive),
+                            location
+                        );
+                    }
+                    StatementKind::StorageAlloc(local) => {
+                        self.visit_local(
+                            $(& $mutability)? *local,
+                            PlaceContext::NonUse(NonUseContext::StorageAlloc),
                             location
                         );
                     }
@@ -844,7 +849,7 @@ macro_rules! make_mir_visitor {
                 &mut self,
                 place: & $($mutability)? Place<'tcx>,
                 variance: $(& $mutability)? ty::Variance,
-                user_ty: & $($mutability)? UserTypeProjection,
+                user_ty: & $($mutability)? UserTypeProjection<'tcx>,
                 location: Location)
             {
                 self.visit_place(
@@ -971,7 +976,7 @@ macro_rules! make_mir_visitor {
                 self.visit_source_scope($(& $mutability)? *scope);
             }
 
-            fn super_user_type_projection(&mut self, _ty: & $($mutability)? UserTypeProjection) {}
+            fn super_user_type_projection(&mut self, _ty: & $($mutability)? UserTypeProjection<'tcx>) {}
 
             fn super_user_type_annotation(
                 &mut self,
@@ -998,9 +1003,7 @@ macro_rules! make_mir_visitor {
                 let basic_block =
                     & $($mutability)? basic_blocks!(body, $($mutability, true)?)[location.block];
                 if basic_block.statements.len() == location.statement_index {
-                    if let Some(ref $($mutability)? terminator) = basic_block.terminator {
-                        self.visit_terminator(terminator, location)
-                    }
+                    self.visit_terminator( & $($mutability)? basic_block.terminator, location)
                 } else {
                     let statement = & $($mutability)?
                         basic_block.statements[location.statement_index];
@@ -1182,7 +1185,9 @@ macro_rules! visit_place_fns {
                 | PlaceElem::PhantomDeref
                 | PlaceElem::ConstantIndex { .. }
                 | PlaceElem::Subslice { .. }
-                | PlaceElem::Downcast(..) => None,
+                | PlaceElem::Downcast(..)
+                | PlaceElem::Wrap(_)
+                | PlaceElem::View(..) => None,
             }
         }
     };
@@ -1267,7 +1272,12 @@ macro_rules! visit_place_fns {
                 | ProjectionElem::PhantomDeref
                 | ProjectionElem::Subslice { from: _, to: _, from_end: _ }
                 | ProjectionElem::ConstantIndex { offset: _, min_length: _, from_end: _ }
-                | ProjectionElem::Downcast(_, _) => {}
+                | ProjectionElem::Downcast(_, _)
+                | ProjectionElem::Wrap(_) => {}
+
+                ProjectionElem::View(_) => {
+                    // FIXME(scrabsha): should we add a `visit_fields` method or sth?
+                }
             }
         }
     };
@@ -1365,6 +1375,8 @@ pub enum NonUseContext {
     StorageLive,
     /// Ending a storage live range.
     StorageDead,
+    /// Ensuring a local has allocated storage.
+    StorageAlloc,
     /// User type annotation assertions for NLL.
     AscribeUserTy(ty::Variance),
     /// The data of a user variable, for debug info.
@@ -1464,7 +1476,11 @@ impl PlaceContext {
         match self {
             PlaceContext::MutatingUse(_) => ty::Invariant,
             PlaceContext::NonUse(
-                StorageDead | StorageLive | VarDebugInfo | BackwardIncompatibleDropHint,
+                StorageDead
+                | StorageLive
+                | StorageAlloc
+                | VarDebugInfo
+                | BackwardIncompatibleDropHint,
             ) => ty::Invariant,
             PlaceContext::NonMutatingUse(
                 Inspect | Copy | Move | PlaceMention | SharedBorrow | FakeBorrow | RawBorrow

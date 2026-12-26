@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use rustc_data_structures::fingerprint::{Fingerprint, PackedFingerprint};
 use rustc_data_structures::fx::FxHashSet;
-use rustc_data_structures::profiling::QueryInvocationId;
+use rustc_data_structures::profiling::{QueryInvocationId, SelfProfilerRef};
 use rustc_data_structures::sharded::ShardedHashMap;
 use rustc_data_structures::stable_hash::{StableHash, StableHasher};
 use rustc_data_structures::sync::{AtomicU64, Lock, WorkerLocal};
@@ -54,8 +54,9 @@ pub enum QuerySideEffect {
     CheckFeature { symbol: Symbol },
 }
 
-#[derive(Clone)]
 pub struct DepGraph {
+    prof: SelfProfilerRef,
+
     data: Option<Arc<DepGraphData>>,
 
     /// This field is used for assigning DepNodeIndices when running in
@@ -63,6 +64,13 @@ pub struct DepGraph {
     /// each task has a `DepNodeIndex` that uniquely identifies it. This unique
     /// ID is used for self-profiling.
     virtual_dep_node_index: Arc<AtomicU32>,
+}
+
+impl Drop for DepGraph {
+    fn drop(&mut self) {
+        let data = self.data.take();
+        self.prof.generic_activity("drop_dep_graph").run(move || drop(data));
+    }
 }
 
 rustc_index::newtype_index! {
@@ -124,7 +132,7 @@ impl Drop for EdgeFrame<'_> {
 }
 
 #[derive(Debug)]
-pub(super) enum DepNodeColor {
+pub enum DepNodeColor {
     Green(DepNodeIndex),
     Red,
     Unknown,
@@ -176,7 +184,7 @@ impl DepGraph {
         session: &Session,
         prev_graph: Arc<SerializedDepGraph>,
         prev_work_products: WorkProductMap,
-        encoder: FileEncoder<'static>,
+        encoder: FileEncoder,
     ) -> DepGraph {
         let prev_index_space_len = prev_graph.index_space_len();
 
@@ -210,6 +218,7 @@ impl DepGraph {
         }
 
         DepGraph {
+            prof: session.prof.clone(),
             data: Some(Arc::new(DepGraphData {
                 previous_work_products: prev_work_products,
                 current,
@@ -223,8 +232,12 @@ impl DepGraph {
         }
     }
 
-    pub fn new_disabled() -> DepGraph {
-        DepGraph { data: None, virtual_dep_node_index: Arc::new(AtomicU32::new(0)) }
+    pub fn new_disabled(sess: &Session) -> DepGraph {
+        DepGraph {
+            prof: sess.prof.clone(),
+            data: None,
+            virtual_dep_node_index: Arc::new(AtomicU32::new(0)),
+        }
     }
 
     #[inline]
@@ -877,7 +890,7 @@ impl DepGraph {
             .any(|node| node.kind == dep_kind)
     }
 
-    fn node_color(&self, dep_node: &DepNode) -> DepNodeColor {
+    pub fn node_color(&self, dep_node: &DepNode) -> DepNodeColor {
         if let Some(ref data) = self.data {
             return data.node_color(dep_node);
         }
@@ -1210,7 +1223,7 @@ impl CurrentDepGraph {
     fn new(
         session: &Session,
         prev_index_space_len: usize,
-        encoder: FileEncoder<'static>,
+        encoder: FileEncoder,
         previous: Arc<SerializedDepGraph>,
     ) -> Self {
         let mut stable_hasher = StableHasher::new();

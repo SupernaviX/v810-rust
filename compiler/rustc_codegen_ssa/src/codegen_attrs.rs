@@ -13,8 +13,8 @@ use rustc_middle::middle::codegen_fn_attrs::{
 };
 use rustc_middle::mono::Visibility;
 use rustc_middle::query::Providers;
-use rustc_middle::ty::{self as ty, TyCtxt};
-use rustc_span::{Span, bug};
+use rustc_middle::ty::{self as ty, Instance, TyCtxt};
+use rustc_span::{Span, Symbol, bug};
 use rustc_target::spec::Os;
 
 use crate::diagnostics;
@@ -202,7 +202,7 @@ fn process_builtin_attrs(
                     if tcx.is_mutable_static(did.into()) {
                         tcx.dcx().span_delayed_bug(
                             *span,
-                            "`extern { #[linkage] static mut ...` is checked in check_attr}",
+                            "`extern { #[linkage] static mut ...` is checked during attribute parsing",
                         );
                     }
                 } else {
@@ -257,11 +257,21 @@ fn process_builtin_attrs(
                     continue;
                 }
 
-                codegen_fn_attrs.foreign_item_symbol_aliases.push((
-                    foreign_item,
-                    if i.is_default { Linkage::WeakAny } else { Linkage::External },
-                    Visibility::Default,
-                ));
+                assert!(codegen_fn_attrs.foreign_item_symbol_alias.is_none());
+                if !i.is_default {
+                    if tcx.generics_of(foreign_item).requires_monomorphization(tcx) {
+                        tcx.dcx().delayed_bug("Generic EII should have emitted an error");
+                    } else {
+                        // FIXME is tcx.symbol_name() here safe or should we move this to
+                        // rustc_symbol_mangling?
+                        codegen_fn_attrs.symbol_name = Some(Symbol::intern(
+                            tcx.symbol_name(Instance::mono(tcx, foreign_item)).name,
+                        ));
+                    }
+                } else {
+                    codegen_fn_attrs.foreign_item_symbol_alias =
+                        Some((foreign_item, Linkage::WeakAny, Visibility::Default));
+                }
                 codegen_fn_attrs.flags |= CodegenFnAttrFlags::EXTERNALLY_IMPLEMENTABLE_ITEM;
 
                 // If the declaration is `#[track_caller]`, derive it onto the implementation
@@ -546,7 +556,7 @@ fn check_result(
             .map(|features| (features.name.as_str(), true))
             .collect(),
     ) {
-        let span = find_attr!(tcx, did, TargetFeature{attr_span: span, ..} => *span)
+        let span = find_attr!(tcx, did, TargetFeature {attr_span: span, ..} => *span)
             .unwrap_or_else(|| tcx.def_span(did));
 
         tcx.dcx().emit_err(diagnostics::TargetFeatureDisableOrEnable {
@@ -564,7 +574,7 @@ fn handle_lang_items(
     attrs: &[Attribute],
     codegen_fn_attrs: &mut CodegenFnAttrs,
 ) {
-    let lang_item = find_attr!(attrs, Lang(lang) => lang);
+    let lang_item = find_attr!(attrs, Lang(lang, _) => lang);
 
     // Weak lang items have the same semantics as "std internal" symbols in the
     // sense that they're preserved through all our LTO passes and only

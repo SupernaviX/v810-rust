@@ -1,4 +1,6 @@
-use crate::callconv::{ArgAbi, FnAbi};
+use rustc_abi::{CanonAbi, HasDataLayout, TyAbiInterface};
+
+use crate::callconv::{ArgAbi, ComputeCallConv};
 
 fn classify_ret<Ty>(ret: &mut ArgAbi<'_, Ty>) {
     if ret.layout.fields.count() > 2 || ret.layout.size.bits() > 64 {
@@ -19,14 +21,26 @@ fn classify_arg<Ty>(arg: &mut ArgAbi<'_, Ty>) {
     }
 }
 
-pub(crate) fn compute_abi_info<Ty>(fn_abi: &mut FnAbi<'_, Ty>) {
-    if !fn_abi.ret.is_ignore() {
-        classify_ret(&mut fn_abi.ret);
+pub(crate) struct V810CallConv;
+
+impl<'a, Ty, C> ComputeCallConv<'a, Ty, C> for V810CallConv
+where
+    Ty: TyAbiInterface<'a, C> + Copy,
+    C: HasDataLayout,
+{
+    fn new(_cx: &C, _conv: CanonAbi, _c_variadic: bool) -> Self {
+        Self
     }
-    for arg in fn_abi.args.iter_mut() {
-        if arg.is_ignore() {
-            continue;
+
+    fn compute_ret_abi(&mut self, _cx: &C, ret: &mut ArgAbi<'a, Ty>) {
+        if !ret.is_ignore() {
+            classify_ret(ret);
         }
-        classify_arg(arg);
+    }
+
+    fn compute_arg_abi(&mut self, _cx: &C, arg: &mut ArgAbi<'a, Ty>, _is_vararg: bool) {
+        if !arg.is_ignore() {
+            classify_arg(arg);
+        }
     }
 }

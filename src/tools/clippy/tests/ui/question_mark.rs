@@ -722,3 +722,184 @@ fn issue_destructuring_assignment() -> Option<(i32, i32)> {
     }
     Some((a, b))
 }
+
+mod issue18194 {
+    fn ref_in_match(opt: &Option<String>) -> Option<&str> {
+        let s = match *opt {
+            //~^ question_mark
+            None => return None,
+            Some(ref s) => s,
+        };
+        Some(s.as_str())
+    }
+
+    fn mut_in_match(opt: &mut Option<String>) -> Option<&str> {
+        let s = match *opt {
+            //~^ question_mark
+            None => return None,
+            Some(ref mut s) => s,
+        };
+        Some(s.as_str())
+    }
+
+    fn cast_in_match(opt: &Option<String>) -> Option<&str> {
+        let s = match *(opt as &Option<String>) {
+            //~^ question_mark
+            None => return None,
+            Some(ref s) => s,
+        };
+        Some(s.as_str())
+    }
+
+    #[expect(clippy::borrowed_box)]
+    fn box_in_match(boxed_opt: &Box<Option<String>>) -> Option<&str> {
+        let s = match **boxed_opt {
+            //~^ question_mark
+            None => return None,
+            Some(ref s) => s,
+        };
+        Some(s.as_str())
+    }
+
+    // Should not lint when `Err` is not bind with the same kind of reference,
+    // which couldn't be converted by `.as_ref()`.
+    fn ref_in_match_res(res: &Result<String, u8>) -> Result<&str, u8> {
+        let s = match *res {
+            Ok(ref s) => s,
+            Err(e) => return Err(e),
+        };
+        Ok(s.as_str())
+    }
+
+    fn ref_err_in_match_res(res: &Result<String, u8>) -> Result<&str, &u8> {
+        let s = match *res {
+            //~^ question_mark
+            Ok(ref s) => s,
+            Err(ref e) => return Err(e),
+        };
+        Ok(s.as_str())
+    }
+
+    // Should not lint when `Err` is not bind with the same kind of reference,
+    // which couldn't be converted by `.as_mut()`.
+    fn mut_in_match_res(res: &mut Result<String, u8>) -> Result<&str, u8> {
+        let s = match *res {
+            Ok(ref mut s) => s,
+            Err(e) => return Err(e),
+        };
+        Ok(s.as_str())
+    }
+
+    // Should not lint because `&mut u8` -> `&u8`
+    fn ref_mut_with_match_deref(res: &mut Result<String, u8>) -> Result<&str, &u8> {
+        let s = match *res {
+            Ok(ref mut s) => s,
+            Err(ref mut e) => return Err(e),
+        };
+        Ok(s.as_str())
+    }
+
+    struct WithLiteral {
+        opt: Option<String>,
+        res: Result<String, u8>,
+    }
+
+    impl WithLiteral {
+        fn match_ref_opt(&self) -> Option<&str> {
+            let l = match &self.opt {
+                //~^ question_mark
+                None => return None,
+                Some(l) => l,
+            };
+            Some(l.as_str())
+        }
+
+        fn match_ref_mut_opt(&mut self) -> Option<&str> {
+            let l = match &mut self.opt {
+                //~^ question_mark
+                None => return None,
+                Some(l) => l,
+            };
+            Some(l.as_str())
+        }
+
+        fn match_ref_res(&self) -> Result<&str, &u8> {
+            let l = match &self.res {
+                //~^ question_mark
+                Ok(s) => s,
+                Err(e) => return Err(e),
+            };
+            Ok(l.as_str())
+        }
+
+        // Should not lint when `Err` is not bind with the same kind of reference,
+        // which couldn't be converted by `.as_mut()`.
+        fn match_ref_mut_res(&mut self) -> Result<&str, &u8> {
+            let l = match &mut self.res {
+                Ok(s) => s,
+                Err(e) => return Err(e),
+            };
+            Ok(l.as_str())
+        }
+
+        fn match_ref_mut_res_mut_err(&mut self) -> Result<&str, &mut u8> {
+            let l = match &mut self.res {
+                //~^ question_mark
+                Ok(s) => s,
+                Err(e) => return Err(e),
+            };
+            Ok(l.as_str())
+        }
+    }
+}
+
+#[rustfmt::skip]
+fn issue16892() -> Option<()> {
+    if let Some(w) = Some(1) { todo!() } else {
+        //~^ question_mark
+        return None;
+    }
+
+    if let Some(x) = Some(1) {
+        //~^ question_mark
+        todo!()
+    } else {
+        return None;
+    }
+
+    _ = if let Some(y) = Some(1) {
+        //~^ question_mark
+        println!("{y}");
+        todo!()
+    } else {
+        return None;
+    };
+
+    if let Some(x) = Some(1) {
+        //~^ question_mark
+        let x = x + 1;
+        todo!()
+    } else {
+        return None;
+    };
+
+    let mut x = 1;
+    if let Some(x) = Some(1) {
+        //~^ question_mark
+        todo!()
+    } else {
+        return None;
+    };
+    x += 1;
+
+    if let Some(y) = Some(1) {
+        //~^ question_mark
+        let x = y + 1;
+        println!("{x}");
+    } else {
+        return None;
+    };
+    x += 1;
+
+    Some(())
+}

@@ -61,7 +61,8 @@
 //! The parts of a [`Vec`] have the following invariants:
 //!
 //! * If [`size_of::<T>()`](size_of) and `cap` are non-zero, then:
-//!   - `ptr` must point to the start of a memory block [*currently allocated*] via `alloc`.
+//!   - `ptr` must point to the start of a memory block allocated with `alloc`; the vector takes
+//!     ownership of this memory block.
 //!   - [`Layout::array::<T>(cap)`] must [*fit*] the memory block of `ptr`. In particular,
 //!     * `T` must have the same alignment as the [`Layout`] `ptr` was allocated with, and
 //!     * `size_of::<T>() * cap` must be at least the size of the [`Layout`] `ptr` was
@@ -89,7 +90,6 @@
 //! deallocating.
 //!
 //! [*fit*]: crate::alloc::Allocator#memory-fitting
-//! [*currently allocated*]: crate::alloc::Allocator#currently-allocated-memory
 //! [`allocate`]: crate::alloc::Allocator::allocate
 //! [`push`]: Vec::push
 //! [`ptr::NonNull::dangling`]: NonNull::dangling
@@ -117,6 +117,7 @@ use crate::alloc::{Allocator, AllocatorNightly, Global};
 use crate::borrow::{Cow, ToOwned};
 use crate::boxed::Box;
 use crate::collections::TryReserveError;
+use crate::collections::retain::retain_raw;
 use crate::raw_vec::RawVec;
 
 mod extract_if;
@@ -1619,8 +1620,14 @@ impl<T, A: Allocator> Vec<T, A> {
 
     /// Converts the vector into a boxed slice.
     ///
-    /// This conversion is in-place if `vec.len() == vec.capacity()`. Otherwise excess capacity
-    /// is discarded by reallocating before doing the conversion.
+    /// This conversion is in-place if `vec.len() == vec.capacity()`.
+    ///
+    /// Before doing the conversion, this method adjusts the vector's allocation as
+    /// needed so that, if a backing allocation is present, the layout of the returned
+    /// slice [*fits*] that allocation. Thus, the vector's former capacity is not needed
+    /// to determine a layout suitable for deallocation.
+    ///
+    /// [*fits*]: crate::alloc::Allocator#memory-fitting
     ///
     /// # Examples
     ///
@@ -1630,7 +1637,7 @@ impl<T, A: Allocator> Vec<T, A> {
     /// let slice = v.into_boxed_slice();
     /// ```
     ///
-    /// Any excess capacity is removed:
+    /// The vector's spare capacity is not retained:
     ///
     /// ```
     /// let mut vec = Vec::with_capacity(10);
@@ -1654,7 +1661,7 @@ impl<T, A: Allocator> Vec<T, A> {
     }
 
     /// Converts the Vec into a boxed array. This conversion will discard any spare capacity,
-    /// if there is any, see [`Vec::shrink_to_fit`].
+    /// if there is any, see [`Vec::into_boxed_slice`].
     /// If you merely wish for a reference to an array, use [`as_array`](https://doc.rust-lang.org/stable/std/primitive.slice.html#method.as_array).
     ///
     /// # Errors
@@ -2428,19 +2435,13 @@ impl<T, A: Allocator> Vec<T, A> {
     /// assert_eq!(vec, [2, 3, 4]);
     /// ```
     #[stable(feature = "vec_retain_mut", since = "1.61.0")]
-    pub fn retain_mut<F>(&mut self, mut f: F)
+    pub fn retain_mut<F>(&mut self, f: F)
     where
         F: FnMut(&mut T) -> bool,
     {
-        let original_len = self.len();
-
-        if original_len == 0 {
-            // Empty case: explicit return allows better optimization, vs letting compiler infer it
-            return;
-        }
-
         #[cfg(all(target_arch = "aarch64", target_feature = "sve"))]
         {
+            let original_len = self.len();
             let long_enough = match mem::size_of::<T>() {
                 1 => original_len >= sve_retain::MIN_SVE_SIZE_1,
                 2 => original_len >= sve_retain::MIN_SVE_SIZE_2,
@@ -2455,87 +2456,12 @@ impl<T, A: Allocator> Vec<T, A> {
             }
         }
 
-        // Vec: [Kept, Kept, Hole, Hole, Hole, Hole, Unchecked, Unchecked]
-        //      |            ^- write                ^- read             |
-        //      |<-              original_len                          ->|
-        // Kept: Elements which predicate returns true on.
-        // Hole: Moved or dropped element slot.
-        // Unchecked: Unchecked valid elements.
-        //
-        // This drop guard will be invoked when predicate or `drop` of element panicked.
-        // It shifts unchecked elements to cover holes and `set_len` to the correct length.
-        // In cases when predicate and `drop` never panick, it will be optimized out.
-        struct PanicGuard<'a, T, A: Allocator> {
-            v: &'a mut Vec<T, A>,
-            read: usize,
-            write: usize,
-            original_len: usize,
-        }
-
-        impl<T, A: Allocator> Drop for PanicGuard<'_, T, A> {
-            #[cold]
-            fn drop(&mut self) {
-                let remaining = self.original_len - self.read;
-                // SAFETY: Trailing unchecked items must be valid since we never touch them.
-                unsafe {
-                    ptr::copy(
-                        self.v.as_ptr().add(self.read),
-                        self.v.as_mut_ptr().add(self.write),
-                        remaining,
-                    );
-                }
-                // SAFETY: After filling holes, all items are in contiguous memory.
-                unsafe {
-                    self.v.set_len(self.write + remaining);
-                }
-            }
-        }
-
-        let mut read = 0;
-        loop {
-            // SAFETY: read < original_len
-            let cur = unsafe { self.get_unchecked_mut(read) };
-            if hint::unlikely(!f(cur)) {
-                break;
-            }
-            read += 1;
-            if read == original_len {
-                // All elements are kept, return early.
-                return;
-            }
-        }
-
-        // Critical section starts here and at least one element is going to be removed.
-        // Advance `g.read` early to avoid double drop if `drop_in_place` panicked.
-        let mut g = PanicGuard { v: self, read: read + 1, write: read, original_len };
-        // SAFETY: previous `read` is always less than original_len.
-        unsafe { ptr::drop_in_place(&mut *g.v.as_mut_ptr().add(read)) };
-
-        while g.read < g.original_len {
-            // SAFETY: `read` is always less than original_len.
-            let cur = unsafe { &mut *g.v.as_mut_ptr().add(g.read) };
-            if !f(cur) {
-                // Advance `read` early to avoid double drop if `drop_in_place` panicked.
-                g.read += 1;
-                // SAFETY: We never touch this element again after dropped.
-                unsafe { ptr::drop_in_place(cur) };
-            } else {
-                // SAFETY: `read` > `write`, so the slots don't overlap.
-                // We use copy for move, and never touch the source element again.
-                unsafe {
-                    let hole = g.v.as_mut_ptr().add(g.write);
-                    ptr::copy_nonoverlapping(cur, hole, 1);
-                }
-                g.write += 1;
-                g.read += 1;
-            }
-        }
-
-        // We are leaving the critical section and no panic happened,
-        // Commit the length change and forget the guard.
-        // SAFETY: `write` is always less than or equal to original_len.
-        unsafe { g.v.set_len(g.write) };
-        mem::forget(g);
+        let buf = self.as_mut_ptr();
+        let front_len = self.len();
+        // SAFETY: `buf[..len]` is initialized. `front_len == self.len`,
+        // so `back` won't be accessed.
+        // Specify `SINGLE_REGION` true because `front_len` always equals `self.len`.
+        unsafe { retain_raw::<true, _, _>(buf, front_len, buf, &mut self.len, f) }
     }
 
     /// Retains only the elements specified by the predicate, passing a mutable reference to it.
@@ -3601,7 +3527,61 @@ where
 {
 }
 
+impl<T: Clone> Vec<T, Global> {
+    /// Create a new `Vec` that contains `elem` `n` times.
+    ///
+    /// This method requires `T` to implement [`Clone`],
+    /// in order to be able to clone the passed value.
+    ///
+    /// If `n` is zero, the vector will not allocate.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `size_of::<T>() * n` exceeds `isize::MAX` bytes.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// #![feature(vec_repeat)]
+    /// let vec = Vec::repeat(0, 3);
+    /// assert_eq!(vec, [0; 3]);
+    /// ```
+    #[cfg(not(no_global_oom_handling))]
+    #[unstable(feature = "vec_repeat", issue = "164215")]
+    #[inline]
+    pub fn repeat(elem: T, n: usize) -> Self {
+        <T as SpecFromElem>::from_elem(elem, n, Global)
+    }
+}
+
 impl<T: Clone, A: Allocator> Vec<T, A> {
+    /// Create a new `Vec` with the provided allocator that contains `elem` `n` times.
+    ///
+    /// This method requires `T` to implement [`Clone`],
+    /// in order to be able to clone the passed value.
+    ///
+    /// If `n` is zero, the vector will not allocate.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `size_of::<T>() * n` exceeds `isize::MAX` bytes.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// #![feature(vec_repeat)]
+    /// use std::alloc::System;
+    ///
+    /// let vec = Vec::repeat_in(0, 3, System);
+    /// assert_eq!(vec, [0; 3]);
+    /// ```
+    #[cfg(not(no_global_oom_handling))]
+    #[unstable(feature = "vec_repeat", issue = "164215")]
+    #[inline]
+    pub fn repeat_in(elem: T, n: usize, alloc: A) -> Self {
+        <T as SpecFromElem>::from_elem(elem, n, alloc)
+    }
+
     /// Resizes the `Vec` in-place so that `len` is equal to `new_len`.
     ///
     /// If `new_len` is greater than `len`, the `Vec` is extended by the
@@ -3948,19 +3928,16 @@ pub fn from_elem<T: Clone>(elem: T, n: usize) -> Vec<T> {
     vec![elem; n]
 }
 
+// This function is required because it ensures the `vec_from_elem` diagnostic
+// item is emitted, which is consumed by Clippy to detect calls to
+// `vec![elem; n]`. We cannot add the item to `Vec::repeat` because then we
+// would end up confusing Clippy.
 #[doc(hidden)]
 #[cfg(not(no_global_oom_handling))]
 #[unstable(feature = "liballoc_internals", issue = "none")]
 #[rustc_diagnostic_item = "vec_from_elem"]
 pub fn from_elem_global<T: Clone>(elem: T, n: usize) -> Vec<T> {
-    <T as SpecFromElem>::from_elem(elem, n, Global)
-}
-
-#[doc(hidden)]
-#[cfg(not(no_global_oom_handling))]
-#[unstable(feature = "allocator_ext", issue = "163177", implied_by = "allocator_api")]
-pub fn from_elem_in<T: Clone, A: Allocator>(elem: T, n: usize, alloc: A) -> Vec<T, A> {
-    <T as SpecFromElem>::from_elem(elem, n, alloc)
+    Vec::repeat(elem, n)
 }
 
 #[cfg(not(no_global_oom_handling))]
@@ -4695,7 +4672,6 @@ where
     }
 }
 
-// note: test pulls in std, which causes errors here
 #[stable(feature = "vec_from_box", since = "1.18.0")]
 impl<T, A: Allocator> From<Box<[T], A>> for Vec<T, A> {
     /// Converts a boxed slice into a vector by transferring ownership of
@@ -4712,27 +4688,17 @@ impl<T, A: Allocator> From<Box<[T], A>> for Vec<T, A> {
     }
 }
 
-// note: test pulls in std, which causes errors here
 #[cfg(not(no_global_oom_handling))]
 #[stable(feature = "box_from_vec", since = "1.20.0")]
 impl<T, A: Allocator> From<Vec<T, A>> for Box<[T], A> {
     /// Converts a vector into a boxed slice.
     ///
-    /// This conversion is in-place if `vec.len() == vec.capacity()`. Otherwise, excess capacity
-    /// is discarded by reallocating before doing the conversion.
+    /// This is equivalent to [`Vec::into_boxed_slice`].
     ///
     /// # Examples
     ///
     /// ```
     /// assert_eq!(Box::from(vec![1, 2, 3]), vec![1, 2, 3].into_boxed_slice());
-    /// ```
-    ///
-    /// Any excess capacity is removed:
-    /// ```
-    /// let mut vec = Vec::with_capacity(10);
-    /// vec.extend([1, 2, 3]);
-    ///
-    /// assert_eq!(Box::from(vec), vec![1, 2, 3].into_boxed_slice());
     /// ```
     fn from(v: Vec<T, A>) -> Self {
         v.into_boxed_slice()

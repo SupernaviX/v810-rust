@@ -27,7 +27,7 @@ use rustc_span::{Span, Symbol};
 use thin_vec::ThinVec;
 
 use crate::context::{AcceptContext, FinalizeCheckContext, FinalizeCheckFn, FinalizeContext};
-use crate::diagnostics::UnusedMultiple;
+use crate::diagnostics::DuplicateAttribute;
 use crate::parser::ArgParser;
 use crate::target_checking::AllowedTargets;
 use crate::{AttributeTemplate, template};
@@ -48,6 +48,7 @@ pub(crate) mod debugger;
 pub(crate) mod deprecation;
 pub(crate) mod diagnostic;
 pub(crate) mod doc;
+pub(crate) mod doc_comment;
 pub(crate) mod dummy;
 pub(crate) mod inline;
 pub(crate) mod instruction_set;
@@ -117,7 +118,7 @@ pub(crate) trait AttributeParser: Default + 'static {
     /// that'd be equivalent to unconditionally applying an attribute to
     /// every single syntax item that could have attributes applied to it.
     /// Your accept mappings should determine whether this returns something.
-    fn finalize(self, cx: &FinalizeContext<'_, '_>) -> Option<AttributeKind>;
+    fn finalize(self, cx: &mut FinalizeContext<'_, '_>) -> Option<AttributeKind>;
 
     /// If this parser produced an attribute, optionally returns a cross-attribute check
     /// to run once *all* attributes on the item have been finalized, together with the
@@ -201,7 +202,7 @@ impl<T: SingleAttributeParser> AttributeParser for Single<T> {
     const ALLOWED_TARGETS: AllowedTargets<'_> = T::ALLOWED_TARGETS;
     const SAFETY: AttributeSafety = T::SAFETY;
 
-    fn finalize(self, _cx: &FinalizeContext<'_, '_>) -> Option<AttributeKind> {
+    fn finalize(self, _cx: &mut FinalizeContext<'_, '_>) -> Option<AttributeKind> {
         let (kind, _span) = self.1?;
         Some(kind)
     }
@@ -233,19 +234,15 @@ impl OnDuplicate {
         used: Span,
         unused: Span,
     ) {
+        let name =
+            Symbol::intern(&P::PATH.iter().map(|i| i.to_string()).collect::<Vec<_>>().join("::"));
         match self {
-            OnDuplicate::Warn => cx.warn_unused_duplicate(used, unused),
-            OnDuplicate::WarnButFutureError => cx.warn_unused_duplicate_future_error(used, unused),
-            OnDuplicate::Error => {
-                cx.emit_err(UnusedMultiple {
-                    this: unused,
-                    other: used,
-                    name: Symbol::intern(
-                        &P::PATH.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(".."),
-                    ),
-                });
-            }
             OnDuplicate::Ignore => {}
+            OnDuplicate::Warn => cx.warn_unused_duplicate(used, unused, name, false),
+            OnDuplicate::WarnButFutureError => cx.warn_unused_duplicate(used, unused, name, true),
+            OnDuplicate::Error => {
+                cx.emit_err(DuplicateAttribute { this: unused, other: used, name, warning: false });
+            }
         }
     }
 }
@@ -389,7 +386,7 @@ impl<T: CombineAttributeParser> AttributeParser for Combine<T> {
     const ALLOWED_TARGETS: AllowedTargets<'_> = T::ALLOWED_TARGETS;
     const SAFETY: AttributeSafety = T::SAFETY;
 
-    fn finalize(self, _cx: &FinalizeContext<'_, '_>) -> Option<AttributeKind> {
+    fn finalize(self, _cx: &mut FinalizeContext<'_, '_>) -> Option<AttributeKind> {
         let first_span = self.first_span?;
         Some(T::CONVERT(self.items, first_span))
     }

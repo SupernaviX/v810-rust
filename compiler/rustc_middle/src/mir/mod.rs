@@ -25,6 +25,7 @@ use rustc_index::{Idx, IndexSlice, IndexVec};
 use rustc_macros::{StableHash, TyDecodable, TyEncodable, TypeFoldable, TypeVisitable};
 use rustc_serialize::{Decodable, Encodable};
 use rustc_span::{DUMMY_SP, Span, Spanned, Symbol, bug};
+use thin_vec::ThinVec;
 use tracing::{debug, trace};
 
 pub use self::query::*;
@@ -35,6 +36,9 @@ use crate::ty::{
     self, GenericArg, GenericArgs, Instance, InstanceKind, List, ShimKind, Ty, TyCtxt,
     TypeVisitableExt, TypingEnv, UserTypeAnnotationIndex,
 };
+
+#[cfg(test)]
+mod tests;
 
 pub mod basic_blocks;
 mod consts;
@@ -267,6 +271,8 @@ pub struct Body<'tcx> {
     ///
     /// This is soundness-critical, we make a guarantee that all consts syntactically mentioned in a
     /// function have successfully evaluated if the function ever gets executed at runtime.
+    ///
+    /// With gca_const_items this also holds the consts named in the function's where clauses.
     pub required_consts: Option<Vec<ConstOperand<'tcx>>>,
 
     /// Further items that were mentioned in this function and hence *may* become monomorphized,
@@ -308,15 +314,6 @@ pub struct Body<'tcx> {
     pub injection_phase: Option<MirPhase>,
 
     pub tainted_by_errors: Option<ErrorGuaranteed>,
-
-    /// Coverage information collected at the THIR/MIR boundary during MIR
-    /// building, to be used by the `InstrumentCoverage` pass.
-    ///
-    /// Only present if coverage is enabled and this function is eligible.
-    /// Boxed to limit space overhead in non-coverage builds.
-    #[type_foldable(identity)]
-    #[type_visitable(ignore)]
-    pub coverage_early_info: Option<Box<coverage::CoverageEarlyInfo>>,
 
     /// Per-function coverage information added by the `InstrumentCoverage`
     /// pass, to be used in conjunction with the coverage statements injected
@@ -368,7 +365,6 @@ impl<'tcx> Body<'tcx> {
             is_polymorphic: false,
             injection_phase: None,
             tainted_by_errors,
-            coverage_early_info: None,
             coverage_mir_info: None,
         };
         body.is_polymorphic = body.has_non_region_param();
@@ -399,7 +395,6 @@ impl<'tcx> Body<'tcx> {
             is_polymorphic: false,
             injection_phase: None,
             tainted_by_errors: None,
-            coverage_early_info: None,
             coverage_mir_info: None,
         };
         body.is_polymorphic = body.has_non_region_param();
@@ -428,7 +423,7 @@ impl<'tcx> Body<'tcx> {
                     )
                 }
                 MirPhase::Analysis(AnalysisPhase::PostCleanup) | MirPhase::Runtime(_) => {
-                    TypingEnv::post_analysis(tcx, self.source.def_id())
+                    TypingEnv::post_analysis_no_rigid_aliases(tcx, self.source.def_id())
                 }
             }
         } else {
@@ -438,7 +433,7 @@ impl<'tcx> Body<'tcx> {
                     ty::TypingMode::non_body_analysis(),
                 ),
                 MirPhase::Analysis(AnalysisPhase::PostCleanup) | MirPhase::Runtime(_) => {
-                    TypingEnv::post_analysis(tcx, self.source.def_id())
+                    TypingEnv::post_analysis_no_rigid_aliases(tcx, self.source.def_id())
                 }
             }
         }
@@ -516,7 +511,7 @@ impl<'tcx> Body<'tcx> {
             &stmts[idx].source_info
         } else {
             assert_eq!(idx, stmts.len());
-            &block.terminator().source_info
+            &block.terminator.source_info
         }
     }
 
@@ -545,7 +540,7 @@ impl<'tcx> Body<'tcx> {
             .statements
             .get(statement_index)
             .map(Either::Left)
-            .unwrap_or_else(|| Either::Right(block_data.terminator()))
+            .unwrap_or_else(|| Either::Right(&block_data.terminator))
     }
 
     #[inline]
@@ -627,7 +622,7 @@ impl<'tcx> Body<'tcx> {
             mono_literal.try_eval_bits(tcx, typing_env)
         };
 
-        let TerminatorKind::SwitchInt { discr, targets } = &block.terminator().kind else {
+        let TerminatorKind::SwitchInt { discr, targets } = &block.terminator.kind else {
             return None;
         };
 
@@ -745,6 +740,21 @@ impl<'tcx> Body<'tcx> {
             None => panic!("mentioned_items for {:?} have not yet been set", self.source.def_id()),
         }
     }
+
+    pub fn can_unwind(&self) -> bool {
+        // If we don't find an unwinding terminator, the function cannot unwind.
+        self.basic_blocks.iter().any(|block| {
+            // Tail calls unwind if the callee unwinds, so we have to defensively assume that the
+            // callee can unwind.
+            if let TerminatorKind::TailCall { .. } = block.terminator.kind {
+                return true;
+            }
+            match block.terminator.unwind() {
+                Some(UnwindAction::Cleanup(_) | UnwindAction::Continue) => true,
+                None | Some(UnwindAction::Unreachable | UnwindAction::Terminate(_)) => false,
+            }
+        })
+    }
 }
 
 impl<'tcx> Index<BasicBlock> for Body<'tcx> {
@@ -795,7 +805,9 @@ impl<T> ClearCrossCrate<T> {
 const TAG_CLEAR_CROSS_CRATE_CLEAR: u8 = 0;
 const TAG_CLEAR_CROSS_CRATE_SET: u8 = 1;
 
-impl<'tcx, E: TyEncoder<'tcx>, T: Encodable<E>> Encodable<E> for ClearCrossCrate<T> {
+impl<'tcx, E: TyEncoder<Interner = TyCtxt<'tcx>>, T: Encodable<E>> Encodable<E>
+    for ClearCrossCrate<T>
+{
     #[inline]
     fn encode(&self, e: &mut E) {
         if E::CLEAR_CROSS_CRATE {
@@ -811,7 +823,9 @@ impl<'tcx, E: TyEncoder<'tcx>, T: Encodable<E>> Encodable<E> for ClearCrossCrate
         }
     }
 }
-impl<'tcx, D: TyDecoder<'tcx>, T: Decodable<D>> Decodable<D> for ClearCrossCrate<T> {
+impl<'tcx, D: TyDecoder<Interner = TyCtxt<'tcx>>, T: Decodable<D>> Decodable<D>
+    for ClearCrossCrate<T>
+{
     #[inline]
     fn decode(d: &mut D) -> ClearCrossCrate<T> {
         if D::CLEAR_CROSS_CRATE {
@@ -977,7 +991,7 @@ pub struct LocalDecl<'tcx> {
     /// e.g., via `let x: T`, then we carry that type here. The MIR
     /// borrow checker needs this information since it can affect
     /// region inference.
-    pub user_ty: Option<Box<UserTypeProjections>>,
+    pub user_ty: Option<Box<UserTypeProjections<'tcx>>>,
 
     /// The *syntactic* (i.e., not visibility) source scope the local is defined
     /// in. If the local was defined in a let-statement, this
@@ -1317,21 +1331,14 @@ impl BasicBlock {
 #[non_exhaustive]
 pub struct BasicBlockData<'tcx> {
     /// List of statements in this block.
-    pub statements: Vec<Statement<'tcx>>,
+    pub statements: ThinVec<Statement<'tcx>>,
 
     /// All debuginfos happen before the statement.
     /// Put debuginfos here when the last statement is eliminated.
     pub after_last_stmt_debuginfos: StmtDebugInfos<'tcx>,
 
     /// Terminator for this block.
-    ///
-    /// N.B., this should generally ONLY be `None` during construction.
-    /// Therefore, you should generally access it via the
-    /// `terminator()` or `terminator_mut()` methods. The only
-    /// exception is that certain passes, such as `simplify_cfg`, swap
-    /// out the terminator temporarily with `None` while they continue
-    /// to recurse over the set of basic blocks.
-    pub terminator: Option<Terminator<'tcx>>,
+    pub terminator: Terminator<'tcx>,
 
     /// If true, this block lies on an unwind path. This is used
     /// during codegen where distinct kinds of basic blocks may be
@@ -1342,34 +1349,12 @@ pub struct BasicBlockData<'tcx> {
 
 impl<'tcx> BasicBlockData<'tcx> {
     pub fn new(terminator: Terminator<'tcx>, is_cleanup: bool) -> BasicBlockData<'tcx> {
-        BasicBlockData::new_stmts(Vec::new(), terminator, is_cleanup)
+        BasicBlockData::new_stmts(ThinVec::new(), terminator, is_cleanup)
     }
 
     pub fn new_stmts(
-        statements: Vec<Statement<'tcx>>,
+        statements: ThinVec<Statement<'tcx>>,
         terminator: Terminator<'tcx>,
-        is_cleanup: bool,
-    ) -> BasicBlockData<'tcx> {
-        BasicBlockData {
-            statements,
-            after_last_stmt_debuginfos: StmtDebugInfos::default(),
-            terminator: Some(terminator),
-            is_cleanup,
-        }
-    }
-
-    /// This is being phased out. Use [`BasicBlockData::new`] instead.
-    pub fn maybe_unterminated(
-        terminator: Option<Terminator<'tcx>>,
-        is_cleanup: bool,
-    ) -> BasicBlockData<'tcx> {
-        BasicBlockData::maybe_unterminated_stmts(Vec::new(), terminator, is_cleanup)
-    }
-
-    /// This is being phased out. Use [`BasicBlockData::new_stmts`] instead.
-    pub fn maybe_unterminated_stmts(
-        statements: Vec<Statement<'tcx>>,
-        terminator: Option<Terminator<'tcx>>,
         is_cleanup: bool,
     ) -> BasicBlockData<'tcx> {
         BasicBlockData {
@@ -1380,24 +1365,10 @@ impl<'tcx> BasicBlockData<'tcx> {
         }
     }
 
-    /// Accessor for terminator.
-    ///
-    /// Terminator may not be None after construction of the basic block is complete. This accessor
-    /// provides a convenient way to reach the terminator.
-    #[inline]
-    pub fn terminator(&self) -> &Terminator<'tcx> {
-        self.terminator.as_ref().expect("invalid terminator state")
-    }
-
-    #[inline]
-    pub fn terminator_mut(&mut self) -> &mut Terminator<'tcx> {
-        self.terminator.as_mut().expect("invalid terminator state")
-    }
-
     /// Does the block have no statements and an unreachable terminator?
     #[inline]
     pub fn is_empty_unreachable(&self) -> bool {
-        self.statements.is_empty() && matches!(self.terminator().kind, TerminatorKind::Unreachable)
+        self.statements.is_empty() && matches!(self.terminator.kind, TerminatorKind::Unreachable)
     }
 
     /// Like [`Terminator::successors`] but tries to use information available from the [`Instance`]
@@ -1409,7 +1380,7 @@ impl<'tcx> BasicBlockData<'tcx> {
         if let Some((bits, targets)) = Body::try_const_mono_switchint(tcx, instance, self) {
             targets.successors_for_value(bits)
         } else {
-            self.terminator().successors()
+            self.terminator.successors()
         }
     }
 
@@ -1554,12 +1525,14 @@ pub struct SourceScopeLocalData {
 /// inferred region `'1`). The second will lead to the constraint `w:
 /// &'static str`.
 #[derive(Clone, Debug, TyEncodable, TyDecodable, StableHash, TypeFoldable, TypeVisitable)]
-pub struct UserTypeProjections {
-    pub contents: Vec<UserTypeProjection>,
+pub struct UserTypeProjections<'tcx> {
+    pub contents: Vec<UserTypeProjection<'tcx>>,
 }
 
-impl UserTypeProjections {
-    pub fn projections(&self) -> impl Iterator<Item = &UserTypeProjection> + ExactSizeIterator {
+impl<'tcx> UserTypeProjections<'tcx> {
+    pub fn projections(
+        &self,
+    ) -> impl Iterator<Item = &UserTypeProjection<'tcx>> + ExactSizeIterator {
         self.contents.iter()
     }
 }
@@ -1581,9 +1554,9 @@ impl UserTypeProjections {
 ///   determined by finding the type of the `.0` field from `T`.
 #[derive(Clone, Debug, TyEncodable, TyDecodable, StableHash, PartialEq)]
 #[derive(TypeFoldable, TypeVisitable)]
-pub struct UserTypeProjection {
+pub struct UserTypeProjection<'tcx> {
     pub base: UserTypeAnnotationIndex,
-    pub projs: Vec<ProjectionKind>,
+    pub projs: Vec<ProjectionKind<'tcx>>,
 }
 
 rustc_index::newtype_index! {
@@ -1640,7 +1613,7 @@ impl Location {
         while let Some(block) = queue.pop() {
             // If we haven't visited this block before, then make sure we visit its predecessors.
             if visited.insert(block) {
-                queue.extend(predecessors[block].iter().cloned());
+                queue.extend(predecessors[block].iter());
             } else {
                 continue;
             }
@@ -1666,7 +1639,7 @@ impl Location {
 
     #[inline]
     pub fn strictly_dominates(&self, other: Location, dominators: &Dominators<BasicBlock>) -> bool {
-        self.block != other.block && dominators.strictly_dominates(self.block, other.block)
+        self != &other && self.dominates(other, dominators)
     }
 }
 
@@ -1713,10 +1686,10 @@ pub fn find_self_call<'tcx>(
     block: BasicBlock,
 ) -> Option<(DefId, GenericArgs<'tcx>)> {
     debug!("find_self_call(local={:?}): terminator={:?}", local, body[block].terminator);
-    if let Some(Terminator { kind: TerminatorKind::Call { func, args, .. }, .. }) =
+    if let Terminator { kind: TerminatorKind::Call { func, args, .. }, .. } =
         &body[block].terminator
         && let Operand::Constant(ConstOperand { const_, .. }) = func
-        && let ty::FnDef(def_id, fn_args) = *const_.ty().kind()
+        && let ty::FnDef(def_id, fn_args) = const_.ty().kind()
         && let Some(item) = tcx.opt_associated_item(def_id)
         && item.is_method()
         && let [Spanned { node: Operand::Move(self_place) | Operand::Copy(self_place), .. }, ..] =
@@ -1753,7 +1726,7 @@ mod size_asserts {
 
     use super::*;
     // tidy-alphabetical-start
-    static_assert_size!(BasicBlockData<'_>, 136);
+    static_assert_size!(BasicBlockData<'_>, 120);
     static_assert_size!(LocalDecl<'_>, 40);
     static_assert_size!(SourceScopeData<'_>, 64);
     static_assert_size!(Statement<'_>, 40);

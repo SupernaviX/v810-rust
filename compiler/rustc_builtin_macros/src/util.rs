@@ -1,6 +1,9 @@
 use rustc_ast::tokenstream::TokenStream;
-use rustc_ast::{self as ast, AttrStyle, Attribute, MetaItem, attr, token};
-use rustc_attr_parsing::{AttributeTemplate, UnusedMultiple, validate_attr};
+use rustc_ast::{
+    self as ast, AttrStyle, Attribute, GenericArg, GenericParam, GenericParamKind, MetaItem, attr,
+    token,
+};
+use rustc_attr_parsing::{AttributeTemplate, DuplicateAttribute, validate_attr};
 use rustc_errors::{Applicability, Diag, ErrorGuaranteed};
 use rustc_expand::base::{Annotatable, ExpandResult, ExtCtxt};
 use rustc_expand::expand::AstFragment;
@@ -51,7 +54,7 @@ pub(crate) fn warn_on_duplicate_attribute(
             DUPLICATE_MACRO_ATTRIBUTES,
             attr.span,
             ecx.current_expansion.lint_node_id,
-            UnusedMultiple { this: attr.span, other: span, name },
+            DuplicateAttribute { this: attr.span, other: span, name, warning: false },
         );
     }
 }
@@ -109,7 +112,7 @@ pub(crate) fn expr_to_spanned_string<'a>(
             Ok(ast::LitKind::ByteStr(..)) => {
                 let mut err = cx.dcx().struct_span_err(expr.span, err_msg);
                 let span = expr.span.shrink_to_lo();
-                err.span_suggestion_short(
+                err.span_suggestion_label(
                     span.with_hi(span.lo() + BytePos(1)),
                     "consider removing the leading `b`",
                     "",
@@ -118,7 +121,7 @@ pub(crate) fn expr_to_spanned_string<'a>(
                 Ok((err, true))
             }
             Ok(ast::LitKind::Err(guar)) => Err(guar),
-            Err(err) => Err(report_lit_error(&cx.sess.psess, err, token_lit, expr.span)),
+            Err(err) => Err(report_lit_error(&cx.sess.psess, err, expr.span)),
             _ => Ok((cx.dcx().struct_span_err(expr.span, err_msg), false)),
         },
         ast::ExprKind::Err(guar) => Err(guar),
@@ -157,10 +160,16 @@ pub(crate) fn check_zero_tts(cx: &ExtCtxt<'_>, span: Span, tts: TokenStream, nam
 }
 
 /// Parse an expression. On error, emit it, advancing to `Eof`, and return `Err`.
-pub(crate) fn parse_expr(p: &mut parser::Parser<'_>) -> Result<Box<ast::Expr>, ErrorGuaranteed> {
+pub(crate) fn parse_expr(
+    p: &mut parser::Parser<'_>,
+    span: Span,
+) -> Result<Box<ast::Expr>, ErrorGuaranteed> {
     let guar = match p.parse_expr() {
         Ok(expr) => return Ok(expr),
-        Err(err) => err.emit_err(),
+        Err(mut err) => {
+            err.span_note(span, "in this macro");
+            err.emit_err()
+        }
     };
     while p.token != token::Eof {
         p.bump();
@@ -214,7 +223,7 @@ pub(crate) fn get_single_expr_from_tts(
         let guar = cx.dcx().emit_err(diagnostics::OnlyOneArgument { span, name });
         return ExpandResult::Ready(Err(guar));
     }
-    let ret = match parse_expr(&mut p) {
+    let ret = match parse_expr(&mut p, span) {
         Ok(ret) => ret,
         Err(guar) => return ExpandResult::Ready(Err(guar)),
     };
@@ -235,7 +244,7 @@ pub(crate) fn get_exprs_from_tts(
     let mut p = cx.new_parser_from_tts(tts);
     let mut es = Vec::new();
     while p.token != token::Eof {
-        let expr = match parse_expr(&mut p) {
+        let expr = match parse_expr(&mut p, cx.call_site()) {
             Ok(expr) => expr,
             Err(guar) => return ExpandResult::Ready(Err(guar)),
         };
@@ -260,4 +269,12 @@ pub(crate) fn get_exprs_from_tts(
         }
     }
     ExpandResult::Ready(Ok(es))
+}
+
+pub(crate) fn generic_param_to_arg(cx: &ExtCtxt<'_>, p: &GenericParam, span: Span) -> GenericArg {
+    match p.kind {
+        GenericParamKind::Lifetime => GenericArg::Lifetime(cx.lifetime(span, p.ident)),
+        GenericParamKind::Type { .. } => GenericArg::Type(cx.ty_ident(span, p.ident)),
+        GenericParamKind::Const { .. } => GenericArg::Const(cx.const_ident(span, p.ident)),
+    }
 }

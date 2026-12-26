@@ -43,9 +43,9 @@ use rustc_lint_defs::builtin::AMBIGUOUS_ASSOCIATED_ITEMS;
 use rustc_macros::{TypeFoldable, TypeVisitable};
 use rustc_middle::middle::stability::AllowUnstable;
 use rustc_middle::ty::{
-    self, Const, FnSigKind, GenericArgKind, GenericParamDefKind, IncludeSizedImplicitBounds,
-    LitToConstInput, Ty, TyCtxt, TypeSuperFoldable, TypeVisitableExt, TypingMode, Unnormalized,
-    Upcast, const_lit_matches_ty, fold_regions,
+    self, Article, Const, FnSigKind, GenericArgKind, GenericParamDefKind,
+    IncludeSizedImplicitBounds, LitToConstInput, Ty, TyCtxt, TypeSuperFoldable, TypeVisitableExt,
+    TypingMode, Unnormalized, Upcast, const_lit_matches_ty, fold_regions,
 };
 use rustc_session::diagnostics::feature_err;
 use rustc_span::def_id::{LocalModId, ModId};
@@ -54,7 +54,7 @@ use rustc_trait_selection::infer::InferCtxtExt;
 use rustc_trait_selection::traits::{self, FulfillmentError};
 use tracing::{debug, instrument};
 
-use crate::check::check_abi;
+use crate::check::{InvalidViewError, check_abi, check_viewed_fields};
 use crate::check_c_variadic_abi;
 use crate::diagnostics::{self, BadReturnTypeNotation, NoFieldOnType, NoVariantNamed};
 use crate::hir_ty_lowering::errors::{
@@ -1549,7 +1549,7 @@ impl<'tcx> dyn HirTyLowerer<'tcx> + '_ {
                             },
                         );
                         let ty::Adt(_, enum_args) = self_ty.kind() else { unreachable!() };
-                        return Ok(TypeRelativePath::Ctor { ctor_def_id, args: *enum_args });
+                        return Ok(TypeRelativePath::Ctor { ctor_def_id, args: enum_args });
                     }
                     if let PermitVariants::Yes = mode.permit_variants() {
                         tcx.check_stability(variant_def.def_id, Some(qpath_hir_id), span, None);
@@ -1655,7 +1655,7 @@ impl<'tcx> dyn HirTyLowerer<'tcx> + '_ {
                     || {
                         let trait_ref =
                             ty::Binder::dummy(trait_ref.instantiate_identity().skip_norm_wip());
-                        traits::supertraits(tcx, trait_ref)
+                        traits::supertraits(tcx, trait_ref).map(Unnormalized::skip_norm_wip)
                     },
                     AssocItemQSelf::SelfTyAlias,
                     assoc_tag,
@@ -1665,7 +1665,7 @@ impl<'tcx> dyn HirTyLowerer<'tcx> + '_ {
                 )?
             }
             (
-                &ty::Param(_),
+                ty::Param(_),
                 Res::SelfTyParam { trait_: param_did } | Res::Def(DefKind::TyParam, param_did),
             ) => self.probe_single_ty_param_bound_for_assoc_item(
                 param_did.expect_local(),
@@ -2427,6 +2427,10 @@ impl<'tcx> dyn HirTyLowerer<'tcx> + '_ {
     }
 
     /// Lower a [`hir::ConstArg`] to a (type-level) [`ty::Const`].
+    ///
+    /// Note that the `ty` provided is merely a hint rather than a requirement for the resulting
+    /// const. In particular, if the resulting const is a [`ty::ConstKind::Value`], the
+    /// [`ty::inherent::ValueConst::ty`] might not necessarily be the `ty` passed in.
     #[instrument(skip(self), level = "debug")]
     pub fn lower_const_arg(&self, const_arg: &hir::ConstArg<'_>, ty: Ty<'tcx>) -> Const<'tcx> {
         let tcx = self.tcx();
@@ -2440,8 +2444,13 @@ impl<'tcx> dyn HirTyLowerer<'tcx> + '_ {
             // up as a region variable in mir borrowck. It would also be somewhat concerning if
             // hir typeck was using equality but mir borrowck wound up using subtyping as that could
             // result in a non-infer in hir typeck but a region variable in borrowck.
+            //
+            // Late-bound regions, like the elided one in `fn foo(_: S<{}>)`, would escape once fed
+            // as the anon const's `type_of`. Vars bound inside the type itself are fine.
             if tcx.features().generic_const_parameter_types()
-                && (ty.has_free_regions() || ty.has_erased_regions())
+                && (ty.has_free_regions()
+                    || ty.has_erased_regions()
+                    || ty.has_escaping_bound_vars())
             {
                 let e = self.dcx().span_err(
                     const_arg.span,
@@ -2529,7 +2538,7 @@ impl<'tcx> dyn HirTyLowerer<'tcx> + '_ {
 
         let elem_ty = match ty.kind() {
             ty::Array(elem_ty, _) => elem_ty,
-            ty::Error(e) => return Const::new_error(tcx, *e),
+            ty::Error(e) => return Const::new_error(tcx, e),
             _ => {
                 let e = tcx
                     .dcx()
@@ -2541,14 +2550,14 @@ impl<'tcx> dyn HirTyLowerer<'tcx> + '_ {
         let elems = array_expr
             .elems
             .iter()
-            .map(|elem| self.lower_const_arg(elem, *elem_ty))
+            .map(|elem| self.lower_const_arg(elem, elem_ty))
             .collect::<Vec<_>>();
 
         // The array len passed in the type might be an infer var, or a const param, or it could
         // just be an incorrect constant. So, construct the resulting valtree's type based on the
         // provided syntax rather than the expected type. The surrounding typeck will catch any
         // mismatches.
-        let valtree_ty = Ty::new_array(tcx, *elem_ty, elems.len() as u64);
+        let valtree_ty = Ty::new_array(tcx, elem_ty, elems.len() as u64);
         let valtree = ty::ValTree::from_branches(tcx, elems);
         ty::Const::new_value(tcx, valtree, valtree_ty)
     }
@@ -2622,16 +2631,16 @@ impl<'tcx> dyn HirTyLowerer<'tcx> + '_ {
 
         let (adt_def, adt_args, variant_did) = match value.ty.kind() {
             ty::FnDef(def_id, fn_args)
-                if let DefKind::Ctor(CtorOf::Variant, _) = tcx.def_kind(*def_id) =>
+                if let DefKind::Ctor(CtorOf::Variant, _) = tcx.def_kind(def_id) =>
             {
-                let parent_did = tcx.parent(*def_id);
+                let parent_did = tcx.parent(def_id);
                 let enum_did = tcx.parent(parent_did);
                 (tcx.adt_def(enum_did), fn_args, parent_did)
             }
             ty::FnDef(def_id, fn_args)
-                if let DefKind::Ctor(CtorOf::Struct, _) = tcx.def_kind(*def_id) =>
+                if let DefKind::Ctor(CtorOf::Struct, _) = tcx.def_kind(def_id) =>
             {
-                let parent_did = tcx.parent(*def_id);
+                let parent_did = tcx.parent(def_id);
                 (tcx.adt_def(parent_did), fn_args, parent_did)
             }
             _ => {
@@ -2699,7 +2708,7 @@ impl<'tcx> dyn HirTyLowerer<'tcx> + '_ {
 
         let tys = match ty.kind() {
             ty::Tuple(tys) => tys,
-            ty::Error(e) => return Const::new_error(tcx, *e),
+            ty::Error(e) => return Const::new_error(tcx, e),
             _ => {
                 let e =
                     tcx.dcx().span_err(span, format!("expected `{}`, found {}", ty, found_tuple()));
@@ -3475,7 +3484,7 @@ impl<'tcx> dyn HirTyLowerer<'tcx> + '_ {
                 *field,
             ),
             hir::TyKind::View(ty, fields) => {
-                self.lower_view(self.lower_ty(ty), fields, hir_ty.span)
+                self.lower_view(hir_ty.hir_id, self.lower_ty(ty), fields, hir_ty.span)
             }
 
             hir::TyKind::Err(guar) => Ty::new_error(tcx, *guar),
@@ -3630,7 +3639,7 @@ impl<'tcx> dyn HirTyLowerer<'tcx> + '_ {
                 tcx,
                 dcx.span_err(ty_span, format!("could not resolve fields of `{ty}`")),
             ),
-            ty::Error(err) => Ty::new_error(tcx, *err),
+            ty::Error(err) => Ty::new_error(tcx, err),
             ty::Bool
             | ty::Char
             | ty::Int(_)
@@ -3889,68 +3898,60 @@ impl<'tcx> dyn HirTyLowerer<'tcx> + '_ {
         ty::Const::new_value(tcx, valtree, adt_ty)
     }
 
-    fn lower_view(&self, inner_ty: Ty<'tcx>, fields: &[Ident], ty_span: Span) -> Ty<'tcx> {
-        // Step 1: check that every field is unique, and keep a list of field that we know are
-        // unique.
-        let mut viewed_fields = Vec::<Ident>::with_capacity(fields.len());
+    fn lower_view(
+        &self,
+        hir_id: HirId,
+        inner_ty: Ty<'tcx>,
+        fields: &[Ident],
+        ty_span: Span,
+    ) -> Ty<'tcx> {
+        match check_viewed_fields(self.tcx(), hir_id, inner_ty, fields, ty_span) {
+            Ok((def, args, fields)) => Ty::new_view(self.tcx(), def, args, fields),
 
-        for f in fields {
-            let f = f.normalize_to_macros_2_0();
-            // PERF: this is quadratic, but ~fine since the amount of fields is very low.
-            if let Some(previous_field_span) =
-                viewed_fields.iter().find_map(|f_| (*f_ == f).then_some(f_.span))
-            {
-                self.dcx().emit_err(diagnostics::ViewedFieldIsAlreadyPartOfTheView {
-                    name: f.name,
-                    span: f.span,
-                    previous_field_span,
-                });
-                continue;
+            Err(e) => {
+                let guar = match e {
+                    InvalidViewError::DuplicateField { field, previous_field_span } => {
+                        self.dcx().emit_err(diagnostics::ViewedFieldIsAlreadyPartOfTheView {
+                            span: field.span,
+                            name: field.name,
+                            previous_field_span,
+                        })
+                    }
+                    InvalidViewError::BaseIsNotStruct { is_adt: true } => {
+                        self.dcx().emit_err(diagnostics::OnlyStructsCanBeViewedAdt {
+                            span: ty_span,
+                            ty: inner_ty,
+                            article: inner_ty.kind().article(),
+                            kind: inner_ty.prefix_string(self.tcx()),
+                        })
+                    }
+                    InvalidViewError::BaseIsNotStruct { is_adt: false } => {
+                        self.dcx().emit_err(diagnostics::OnlyStructsCanBeViewedNonAdt {
+                            span: ty_span,
+                            ty: inner_ty,
+                        })
+                    }
+                    InvalidViewError::InferredFieldSet => {
+                        self.dcx().emit_err(diagnostics::InferredViewedFieldSet { span: ty_span })
+                    }
+                    InvalidViewError::DefHasErrors(guar) => return Ty::new_error(self.tcx(), guar),
+                    InvalidViewError::NoFieldOnType(field) => {
+                        self.dcx().emit_err(diagnostics::NoFieldOnType {
+                            span: field.span,
+                            field,
+                            ty: inner_ty,
+                        })
+                    }
+                    InvalidViewError::InnerViewDoesNotContainField(field) => {
+                        self.dcx().emit_err(diagnostics::InnerViewDoesNotContainField {
+                            span: ty_span,
+                            field,
+                        })
+                    }
+                };
+
+                Ty::new_error(self.tcx(), guar)
             }
-            viewed_fields.push(f);
         }
-
-        // Step 2: check that the viewed type is a struct.
-        let (ty::Adt(def, args) | ty::View(def, args, _)) = inner_ty.kind() else {
-            let guar = self.dcx().emit_err(diagnostics::OnlyStructsCanBeViewedNonAdt {
-                ty: inner_ty,
-                span: ty_span,
-            });
-            return Ty::new_error(self.tcx(), guar);
-        };
-
-        if !def.is_struct() {
-            let guar = self.dcx().emit_err(diagnostics::OnlyStructsCanBeViewedAdt {
-                ty: inner_ty,
-                span: ty_span,
-                article: def.article(),
-                kind: def.descr(),
-            });
-            return Ty::new_error(self.tcx(), guar);
-        }
-
-        // Step 3: check that every viewed field exists.
-        let mut viewed_indices = Vec::with_capacity(viewed_fields.len());
-        let mut error = None;
-        for field in viewed_fields {
-            let Some((field_idx, _)) = def
-                .non_enum_variant()
-                .fields
-                .iter_enumerated()
-                .find(|(_, f)| f.ident(self.tcx()).normalize_to_macros_2_0() == field)
-            else {
-                let err =
-                    self.dcx().emit_err(NoFieldOnType { span: field.span, field, ty: inner_ty });
-                error = Some(err);
-                continue;
-            };
-
-            viewed_indices.push(field_idx);
-        }
-        if let Some(guar) = error {
-            return Ty::new_error(self.tcx(), guar);
-        }
-
-        Ty::new_view(self.tcx(), *def, *args, &viewed_indices)
     }
 }

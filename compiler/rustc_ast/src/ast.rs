@@ -38,9 +38,9 @@ use thin_vec::{ThinVec, thin_vec};
 
 use crate::attr::data_structures::CfgEntry;
 pub use crate::format::*;
+use crate::parser::{ExprPrecedence, Fixity};
 use crate::token::{self, CommentKind, Delimiter};
 use crate::tokenstream::{DelimSpan, LazyTokenStream, TokenStream, TokenTree};
-use crate::util::parser::{ExprPrecedence, Fixity};
 use crate::visit::{AssocCtxt, BoundKind, LifetimeCtxt};
 
 /// A "Label" is an identifier of some point in sources,
@@ -354,7 +354,7 @@ impl From<ParenthesizedArgs> for Box<GenericArgs> {
 pub struct ParenthesizedArgs {
     /// ```text
     /// Foo(A, B) -> C
-    /// ^^^^^^^^^^^^^^
+    ///    ^^^^^^^^^^^
     /// ```
     pub span: Span,
 
@@ -1048,6 +1048,54 @@ impl BinOpKind {
         }
     }
 
+    pub fn article(&self) -> &'static str {
+        use BinOpKind::*;
+        match self {
+            Add => "an",
+            Sub => "a",
+            Mul => "a",
+            Div => "a",
+            Rem => "a",
+            And => "an",
+            Or => "an",
+            BitXor => "a",
+            BitAnd => "a",
+            BitOr => "a",
+            Shl => "a",
+            Shr => "a",
+            Eq => "an",
+            Lt => "a",
+            Le => "a",
+            Ne => "a",
+            Ge => "a",
+            Gt => "a",
+        }
+    }
+
+    pub fn name(&self) -> &'static str {
+        use BinOpKind::*;
+        match self {
+            Add => "addition",
+            Sub => "subtraction",
+            Mul => "multiplication",
+            Div => "division",
+            Rem => "remainder",
+            And => "and",
+            Or => "or",
+            BitXor => "bitwise-xor",
+            BitAnd => "bitwise-and",
+            BitOr => "bitwise-or",
+            Shl => "shift-left",
+            Shr => "shift-right",
+            Eq => "equals",
+            Lt => "less-than",
+            Le => "less-than or equals",
+            Ne => "not-equal",
+            Ge => "more-than or equals",
+            Gt => "more-than",
+        }
+    }
+
     pub fn is_lazy(&self) -> bool {
         matches!(self, BinOpKind::And | BinOpKind::Or)
     }
@@ -1441,33 +1489,6 @@ impl Expr {
         }
     }
 
-    /// Determines whether this expression is a macro call optionally wrapped in braces . If
-    /// `already_stripped_block` is set then we do not attempt to peel off a layer of braces.
-    ///
-    /// Returns the [`NodeId`] of the macro call and whether a layer of braces has been peeled
-    /// either before, or part of, this function.
-    pub fn optionally_braced_mac_call(
-        &self,
-        already_stripped_block: bool,
-    ) -> Option<(bool, NodeId)> {
-        match &self.kind {
-            ExprKind::Block(block, None)
-                if let [stmt] = &*block.stmts
-                    && !already_stripped_block =>
-            {
-                match &stmt.kind {
-                    StmtKind::MacCall(_) => Some((true, stmt.id)),
-                    StmtKind::Expr(expr) if let ExprKind::MacCall(_) = &expr.kind => {
-                        Some((true, expr.id))
-                    }
-                    _ => None,
-                }
-            }
-            ExprKind::MacCall(_) => Some((already_stripped_block, self.id)),
-            _ => None,
-        }
-    }
-
     pub fn to_bound(&self) -> Option<GenericBound> {
         match &self.kind {
             ExprKind::Path(None, path) => Some(GenericBound::Trait(PolyTraitRef::new(
@@ -1612,6 +1633,7 @@ impl Expr {
             | ExprKind::Match(..)
             | ExprKind::MethodCall(..)
             | ExprKind::OffsetOf(..)
+            | ExprKind::RawHandle(..)
             | ExprKind::Paren(..)
             | ExprKind::Path(..)
             | ExprKind::Repeat(..)
@@ -1624,9 +1646,13 @@ impl Expr {
             | ExprKind::UnsafeBinderCast(..)
             | ExprKind::While(..)
             | ExprKind::Yield(YieldKind::Postfix(..))
-            | ExprKind::GcaMacro(..)
+            | ExprKind::Gca(..)
+            | ExprKind::Rescope(..)
             | ExprKind::Err(_)
             | ExprKind::Dummy => prefix_attrs_precedence(&self.attrs),
+
+            // FIXME(scrabsha):
+            ExprKind::ViewProjection(..) => unimplemented!(),
         }
     }
 
@@ -1865,11 +1891,14 @@ pub enum ExprKind {
     /// Output of the `asm!()` macro.
     InlineAsm(Box<InlineAsm>),
 
-    /// An `offset_of` expression (e.g., `k#offset_of(Struct, field)`).
+    /// An offset-of expression (e.g., `k#offset_of(Struct, field)`).
     ///
     /// Usually not written directly in user code but
     /// indirectly via the macro `core::mem::offset_of!(...)`.
     OffsetOf(Box<Ty>, ThinVec<Ident>),
+
+    /// A `raw_handle` expression (e.g., `raw_handle!(expr)`).
+    RawHandle(Box<Expr>),
 
     /// A macro invocation; pre-expansion.
     MacCall(Box<MacCall>),
@@ -1919,10 +1948,22 @@ pub enum ExprKind {
     /// A `format_args!()` expression.
     FormatArgs(Box<FormatArgs>),
 
+    /// A `view_projection!()` expression.
+    ViewProjection(Box<Expr>, ThinVec<Ident>),
+
     UnsafeBinderCast(UnsafeBinderCastKind, Box<Expr>, Option<Box<Ty>>),
 
-    /// An mGCA `gca!()` expression.
-    GcaMacro(Box<Expr>),
+    /// An mGCA expression (e.g., `k#gca(0)`).
+    ///
+    /// Usually not written directly in user code but indirectly via the macro
+    /// `std::gca` (`core::marker::gca`).
+    Gca(Box<Expr>),
+
+    /// A rescope expression (e.g., `k#rescope_scope('l => e)` or `k#rescope_extend('l => e)`).
+    ///
+    /// Usually not written directly in user code but indirectly via the
+    /// macros `core::temporary_rescoping::{scope,extend}`, respectively.
+    Rescope(RescopeKind, Label, Box<Expr>),
 
     /// Placeholder for an expression that wasn't syntactically well formed in some way.
     Err(ErrorGuaranteed),
@@ -1977,6 +2018,13 @@ pub enum UnsafeBinderCastKind {
     Wrap,
     // e.g. `unsafe<'a> &'a i32` -> `&i32`
     Unwrap,
+}
+
+/// Differentiates between the temporary re-scoping operators `scope!` and `extend!`
+#[derive(Clone, Copy, Encodable, Decodable, Debug, PartialEq, Eq, StableHash, Walkable)]
+pub enum RescopeKind {
+    Scope,
+    Extend,
 }
 
 /// The explicit `Self` type in a "qualified path".
@@ -2571,8 +2619,11 @@ pub enum TyKind {
     FieldOf(Box<Ty>, Option<Ident>, Ident),
     /// A view of a type. `T.{ field_1, field_2 }`.
     View(Box<Ty>, #[visitable(ignore)] ThinVec<Ident>),
-    /// An mGCA `gca!()` expression.
-    GcaMacro(Box<Expr>),
+    /// An mGCA expression (e.g., `k#gca(0)`), not a real type.
+    ///
+    /// Usually not written directly in user code but indirectly via the macro
+    /// `std::gca` (`core::marker::gca`).
+    Gca(Box<Expr>),
     /// Sometimes we need a dummy value when no error has occurred.
     Dummy,
     /// Placeholder for a kind that has failed to be defined.
@@ -3483,111 +3534,132 @@ pub enum AttrKind {
 /// means it can only be added to items that cannot later be observed by other macros.
 #[derive(Clone, Encodable, Decodable, Debug, Walkable)]
 pub enum GeneratedAttr {
+    // tidy-alphabetical-start
     AutomaticallyDerived,
-    RustcConstUnstableDerived,
-    Inline,
-    DocHidden,
     CoverageOff,
+    DocHidden,
+    Inline,
+    PreludeImport,
+    RustcConstUnstableDerived,
+    RustcMain,
     RustcTestMarker(Symbol),
     RustcTrivialFieldReads,
+    // tidy-alphabetical-end
 }
 
 impl GeneratedAttr {
     pub fn descr(&self) -> String {
         match self {
+            // tidy-alphabetical-start
             GeneratedAttr::AutomaticallyDerived => "#[automatically_derived]".into(),
+            GeneratedAttr::CoverageOff => "#[coverage(off)]".into(),
+            GeneratedAttr::DocHidden => "#[doc(hidden)]".into(),
+            GeneratedAttr::Inline => "#[inline]".into(),
+            GeneratedAttr::PreludeImport => "#[prelude_import]".into(),
             GeneratedAttr::RustcConstUnstableDerived => {
                 "#[rustc_const_unstable(feature = \"derive_const\", issue = \"143874\")]".into()
             }
-            GeneratedAttr::Inline => "#[inline]".into(),
-            GeneratedAttr::DocHidden => "#[doc(hidden)]".into(),
-            GeneratedAttr::CoverageOff => "#[coverage(off)]".into(),
+            GeneratedAttr::RustcMain => "#[rustc_main]".into(),
             GeneratedAttr::RustcTestMarker(test_path) => {
                 format!("#[rustc_test_marker = \"{test_path}\"]")
             }
             GeneratedAttr::RustcTrivialFieldReads => "#[rustc_trivial_field_reads]".into(),
+            // tidy-alphabetical-end
         }
     }
     pub fn value_span(&self) -> Option<Span> {
         match self {
+            // tidy-alphabetical-start
             GeneratedAttr::AutomaticallyDerived => None,
-            GeneratedAttr::RustcConstUnstableDerived => None,
-            GeneratedAttr::Inline => None,
-            GeneratedAttr::DocHidden => None,
             GeneratedAttr::CoverageOff => None,
+            GeneratedAttr::DocHidden => None,
+            GeneratedAttr::Inline => None,
+            GeneratedAttr::PreludeImport => None,
+            GeneratedAttr::RustcConstUnstableDerived => None,
+            GeneratedAttr::RustcMain => None,
             GeneratedAttr::RustcTestMarker(_) => None,
             GeneratedAttr::RustcTrivialFieldReads => None,
+            // tidy-alphabetical-end
         }
     }
 
     pub fn is_doc_comment(&self) -> bool {
         match self {
+            // tidy-alphabetical-start
             GeneratedAttr::AutomaticallyDerived => false,
-            GeneratedAttr::RustcConstUnstableDerived => false,
-            GeneratedAttr::Inline => false,
-            GeneratedAttr::DocHidden => false,
             GeneratedAttr::CoverageOff => false,
+            GeneratedAttr::DocHidden => false,
+            GeneratedAttr::Inline => false,
+            GeneratedAttr::PreludeImport => false,
+            GeneratedAttr::RustcConstUnstableDerived => false,
+            GeneratedAttr::RustcMain => false,
             GeneratedAttr::RustcTestMarker(_) => false,
             GeneratedAttr::RustcTrivialFieldReads => false,
+            // tidy-alphabetical-end
         }
     }
 
     pub fn path(&self) -> &[Symbol] {
         match self {
+            // tidy-alphabetical-start
             GeneratedAttr::AutomaticallyDerived => &[sym::automatically_derived],
-            GeneratedAttr::RustcConstUnstableDerived => &[sym::rustc_const_unstable],
-            GeneratedAttr::Inline => &[sym::inline],
-            GeneratedAttr::DocHidden => &[sym::doc],
             GeneratedAttr::CoverageOff => &[sym::coverage],
+            GeneratedAttr::DocHidden => &[sym::doc],
+            GeneratedAttr::Inline => &[sym::inline],
+            GeneratedAttr::PreludeImport => &[sym::prelude_import],
+            GeneratedAttr::RustcConstUnstableDerived => &[sym::rustc_const_unstable],
+            GeneratedAttr::RustcMain => &[sym::rustc_main],
             GeneratedAttr::RustcTestMarker(_) => &[sym::rustc_test_marker],
             GeneratedAttr::RustcTrivialFieldReads => &[sym::rustc_trivial_field_reads],
+            // tidy-alphabetical-end
         }
     }
 
     pub fn path_span(&self) -> Option<Span> {
         match self {
+            // tidy-alphabetical-start
             GeneratedAttr::AutomaticallyDerived => None,
-            GeneratedAttr::RustcConstUnstableDerived => None,
-            GeneratedAttr::Inline => None,
-            GeneratedAttr::DocHidden => None,
             GeneratedAttr::CoverageOff => None,
+            GeneratedAttr::DocHidden => None,
+            GeneratedAttr::Inline => None,
+            GeneratedAttr::PreludeImport => None,
+            GeneratedAttr::RustcConstUnstableDerived => None,
+            GeneratedAttr::RustcMain => None,
             GeneratedAttr::RustcTestMarker(_) => None,
             GeneratedAttr::RustcTrivialFieldReads => None,
+            // tidy-alphabetical-end
         }
     }
 
-    pub fn is_word(&self) -> bool {
-        match self {
-            GeneratedAttr::AutomaticallyDerived => true,
-            GeneratedAttr::RustcConstUnstableDerived => false,
-            GeneratedAttr::Inline => true,
-            GeneratedAttr::DocHidden => false,
-            GeneratedAttr::CoverageOff => false,
-            GeneratedAttr::RustcTestMarker(_) => false,
-            GeneratedAttr::RustcTrivialFieldReads => false,
-        }
-    }
     pub fn value_str(&self) -> Option<Symbol> {
         match self {
+            // tidy-alphabetical-start
             GeneratedAttr::AutomaticallyDerived => None,
-            GeneratedAttr::RustcConstUnstableDerived => None,
-            GeneratedAttr::Inline => None,
-            GeneratedAttr::DocHidden => None,
             GeneratedAttr::CoverageOff => None,
+            GeneratedAttr::DocHidden => None,
+            GeneratedAttr::Inline => None,
+            GeneratedAttr::PreludeImport => None,
+            GeneratedAttr::RustcConstUnstableDerived => None,
+            GeneratedAttr::RustcMain => None,
             GeneratedAttr::RustcTestMarker(test_path) => Some(*test_path),
             GeneratedAttr::RustcTrivialFieldReads => None,
+            // tidy-alphabetical-end
         }
     }
 
     pub fn doc_str_and_fragment_kind(&self) -> Option<!> {
         match self {
+            // tidy-alphabetical-start
             GeneratedAttr::AutomaticallyDerived => None,
-            GeneratedAttr::RustcConstUnstableDerived => None,
-            GeneratedAttr::Inline => None,
-            GeneratedAttr::DocHidden => None,
             GeneratedAttr::CoverageOff => None,
+            GeneratedAttr::DocHidden => None,
+            GeneratedAttr::Inline => None,
+            GeneratedAttr::PreludeImport => None,
+            GeneratedAttr::RustcConstUnstableDerived => None,
+            GeneratedAttr::RustcMain => None,
             GeneratedAttr::RustcTestMarker(_) => None,
             GeneratedAttr::RustcTrivialFieldReads => None,
+            // tidy-alphabetical-end
         }
     }
 
@@ -3663,6 +3735,14 @@ pub enum SyntheticAttr {
     ///
     /// The attribute is used by rustdoc to display `doc_cfg` information and by some clippy lints.
     CfgAttrTrace(CfgEntry),
+
+    /// This synthetic attribute is added by the `#[test]` and `#[bench]` macros to the annotated
+    /// function, so that tools (e.g. rustc drivers doing analysis) can find test entry points
+    /// without relying on unstable details such test lowering.
+    ///
+    /// The attribute is not used by rustc directly and is instead only provided as a utility for
+    /// out of tree users.
+    TestEntrypoint,
 }
 
 impl AttrItem {
@@ -4247,7 +4327,6 @@ pub struct TestBinderRegionEquality {
 #[derive(Clone, Encodable, Decodable, Debug, Walkable)]
 pub struct TestBinderForall {
     pub span: Span,
-    pub node_id: NodeId,
     pub generics: Generics,
     pub body: TestBinderBody,
     pub assert_on_exit: Option<ThinVec<TestBinderConstraint>>,
@@ -4256,7 +4335,6 @@ pub struct TestBinderForall {
 #[derive(Clone, Encodable, Decodable, Debug, Walkable)]
 pub struct TestBinderExists {
     pub span: Span,
-    pub node_id: NodeId,
     pub params: ThinVec<GenericParam>,
     pub body: TestBinderBody,
 }

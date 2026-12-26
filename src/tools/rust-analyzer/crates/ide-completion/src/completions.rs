@@ -548,7 +548,7 @@ impl Completions {
         CompletionItem::new(
             SymbolKind::LifetimeParam,
             ctx.source_range(),
-            name.display_no_db(ctx.edition).to_smolstr(),
+            name.display(ctx.db, ctx.edition).to_smolstr(),
             ctx.edition,
         )
         .add_to(self, ctx.db)
@@ -558,7 +558,7 @@ impl Completions {
         CompletionItem::new(
             SymbolKind::Label,
             ctx.source_range(),
-            name.display_no_db(ctx.edition).to_smolstr(),
+            name.display(ctx.db, ctx.edition).to_smolstr(),
             ctx.edition,
         )
         .add_to(self, ctx.db)
@@ -684,6 +684,7 @@ pub(super) fn complete_name(
     match kind {
         NameKind::Const => {
             item_list::trait_impl::complete_trait_impl_const(acc, ctx, name);
+            item_list::complete_keywords_after_const(acc, ctx);
         }
         NameKind::Function => {
             item_list::trait_impl::complete_trait_impl_fn(acc, ctx, name);
@@ -760,6 +761,7 @@ pub(super) fn complete_name_ref<'db>(
                         | TypeLocation::TypeBound
                         | TypeLocation::ImplTarget
                         | TypeLocation::ImplTrait
+                        | TypeLocation::AnchorTrait
                         | TypeLocation::Other => (),
                     }
                 }

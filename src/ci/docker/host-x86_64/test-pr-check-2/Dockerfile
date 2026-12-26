@@ -12,7 +12,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
   python3-pip \
   python3-pkg-resources \
   git \
-  cmake \
   sudo \
   gdb \
   xz-utils \
@@ -20,6 +19,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
   pkg-config \
   mingw-w64 \
   && rm -rf /var/lib/apt/lists/*
+RUN curl -OL https://github.com/Kitware/CMake/releases/download/v3.31.12/cmake-3.31.12-linux-x86_64.tar.gz && \
+  tar -xvf cmake-3.31.12-linux-x86_64.tar.gz && \
+  mv cmake-3.31.12-linux-x86_64/bin/* /usr/local/bin && \
+  mv cmake-3.31.12-linux-x86_64/share/* /usr/local/share
 
 RUN curl -L https://ci-mirrors.rust-lang.org/rustc/wasi-sdk-34.0-x86_64-linux.tar.gz | \
   tar -xz

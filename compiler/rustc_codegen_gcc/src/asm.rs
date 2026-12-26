@@ -69,7 +69,7 @@ use crate::type_of::LayoutGccExt;
 //                                      where "tmp" is a temporary unused variable
 //
 // * `out/in/inout("explicit register") var` -> translated to one or two operands as described above
-//                                              with `"r"(var)` constraint,
+//                                              with the register class constraint,
 //                                              and one register variable assigned to the desired register.
 
 const ATT_SYNTAX_INS: &str = ".att_syntax noprefix\n\t";
@@ -169,13 +169,14 @@ impl<'a, 'gcc, 'tcx> AsmBuilderMethods<'tcx> for Builder<'a, 'gcc, 'tcx> {
         // Also, we don't emit any asm operands immediately; we save them to
         // the one of the buffers to be emitted later.
 
-        let mut input_registers = vec![];
+        let mut input_registers = FxHashMap::default();
+        let mut tied_inputs = vec![];
 
-        for op in rust_operands {
+        for (rust_idx, op) in rust_operands.iter().enumerate() {
             if let InlineAsmOperandRef::In { reg, .. } = *op
                 && let ConstraintOrRegister::Register(reg_name) = reg_to_gcc(reg)
             {
-                input_registers.push(reg_name);
+                input_registers.insert(reg_name, rust_idx);
             }
         }
 
@@ -201,18 +202,13 @@ impl<'a, 'gcc, 'tcx> AsmBuilderMethods<'tcx> for Builder<'a, 'gcc, 'tcx> {
                             continue;
                         }
                         (Register(reg_name), None) => {
-                            if input_registers.contains(&reg_name) {
-                                // the `clobber_abi` operand is converted into a series of
-                                // `lateout("reg") _` operands. Of course, a user could also
-                                // explicitly define such an output operand.
-                                //
-                                // GCC does not allow input registers to be clobbered, so if this out register
-                                // is also used as an in register, do not add it to the clobbers list.
-                                // it will be treated as a lateout register with `out_place: None`
+                            if let Some(&input_idx) = input_registers.get(reg_name) {
+                                // GCC forbids clobbering an input. Treat a discarded lateout
+                                // (including one from clobber_abi) as part of the same operand.
                                 if !late {
                                     bug!("input registers can only be used as lateout registers");
                                 }
-                                ("r", dummy_output_type(self.cx, reg.reg_class()))
+                                tied_inputs.push(input_idx);
                             } else {
                                 let is_target_supported = match reg.reg_class() {
                                     // `clobber_abi` clobbers spe_acc on all PowerPC targets. This
@@ -239,8 +235,8 @@ impl<'a, 'gcc, 'tcx> AsmBuilderMethods<'tcx> for Builder<'a, 'gcc, 'tcx> {
                                 if is_target_supported && !clobbers.contains(&reg_name) {
                                     clobbers.push(reg_name);
                                 }
-                                continue;
                             }
+                            continue;
                         }
                     };
 
@@ -318,8 +314,7 @@ impl<'a, 'gcc, 'tcx> AsmBuilderMethods<'tcx> for Builder<'a, 'gcc, 'tcx> {
                 InlineAsmOperandRef::SymThreadLocalStatic { def_id } => {
                     // FIXME(@Amanieu): Additional mangling is needed on
                     // some targets to add a leading underscore (Mach-O).
-                    constants_len +=
-                        self.tcx.symbol_name(Instance::mono(self.tcx, def_id)).name.len();
+                    constants_len += self.symbol_name(Instance::mono(self.tcx, def_id)).len();
                 }
 
                 InlineAsmOperandRef::Label { label } => {
@@ -330,6 +325,15 @@ impl<'a, 'gcc, 'tcx> AsmBuilderMethods<'tcx> for Builder<'a, 'gcc, 'tcx> {
 
         // 2. Register variables.
         for (rust_idx, op) in rust_operands.iter().enumerate() {
+            // Lower in("reg") x, lateout("reg") _ as inlateout("reg") x => _.
+            // A separate dummy output could be allocated to a different register.
+            let op = if let InlineAsmOperandRef::In { reg, value } = *op
+                && tied_inputs.contains(&rust_idx)
+            {
+                &InlineAsmOperandRef::InOut { reg, late: true, in_value: value, out_place: None }
+            } else {
+                op
+            };
             match *op {
                 // `out("explicit register") var`
                 InlineAsmOperandRef::Out { reg, late, place } => {
@@ -346,7 +350,7 @@ impl<'a, 'gcc, 'tcx> AsmBuilderMethods<'tcx> for Builder<'a, 'gcc, 'tcx> {
                         tmp_var.set_register_name(reg_name);
 
                         outputs.push(AsmOutOperand {
-                            constraint: "r",
+                            constraint: reg_class_to_gcc(reg.reg_class()),
                             rust_idx,
                             late,
                             readwrite: false,
@@ -374,7 +378,7 @@ impl<'a, 'gcc, 'tcx> AsmBuilderMethods<'tcx> for Builder<'a, 'gcc, 'tcx> {
                         self.llbb().add_assignment(None, reg_var, value);
 
                         inputs.push(AsmInOperand {
-                            constraint: "r".into(),
+                            constraint: Cow::Borrowed(reg_class_to_gcc(reg.reg_class())),
                             rust_idx,
                             val: reg_var.to_rvalue(),
                         });
@@ -392,7 +396,7 @@ impl<'a, 'gcc, 'tcx> AsmBuilderMethods<'tcx> for Builder<'a, 'gcc, 'tcx> {
                         tmp_var.set_register_name(reg_name);
 
                         outputs.push(AsmOutOperand {
-                            constraint: "r",
+                            constraint: reg_class_to_gcc(reg.reg_class()),
                             rust_idx,
                             late,
                             readwrite: false,
@@ -425,8 +429,7 @@ impl<'a, 'gcc, 'tcx> AsmBuilderMethods<'tcx> for Builder<'a, 'gcc, 'tcx> {
                 InlineAsmOperandRef::SymThreadLocalStatic { def_id } => {
                     // FIXME(@Amanieu): Additional mangling is needed on
                     // some targets to add a leading underscore (MachO).
-                    constants_len +=
-                        self.tcx.symbol_name(Instance::mono(self.tcx, def_id)).name.len();
+                    constants_len += self.symbol_name(Instance::mono(self.tcx, def_id)).len();
                 }
 
                 InlineAsmOperandRef::Label { .. } => {
@@ -507,7 +510,6 @@ impl<'a, 'gcc, 'tcx> AsmBuilderMethods<'tcx> for Builder<'a, 'gcc, 'tcx> {
                                 Scalar::Int(int) => {
                                     // Const operands get injected directly into the template
                                     let string = rustc_codegen_ssa::common::asm_const_to_str(
-                                        self.tcx,
                                         span,
                                         int,
                                         self.layout_of(ty),
@@ -521,7 +523,7 @@ impl<'a, 'gcc, 'tcx> AsmBuilderMethods<'tcx> for Builder<'a, 'gcc, 'tcx> {
                                     // FIXME(@Amanieu): Additional mangling is needed on
                                     // some targets to add a leading underscore (Mach-O)
                                     // or byte count suffixes (x86 Windows).
-                                    template_str.push_str(sym.name);
+                                    template_str.push_str(sym);
 
                                     if offset != Size::ZERO {
                                         let offset =
@@ -536,7 +538,7 @@ impl<'a, 'gcc, 'tcx> AsmBuilderMethods<'tcx> for Builder<'a, 'gcc, 'tcx> {
                             // FIXME(@Amanieu): Additional mangling is needed on
                             // some targets to add a leading underscore (Mach-O).
                             let instance = Instance::mono(self.tcx, def_id);
-                            let name = self.tcx.symbol_name(instance).name;
+                            let name = self.symbol_name(instance);
                             template_str.push_str(name);
                         }
 
@@ -610,12 +612,6 @@ impl<'a, 'gcc, 'tcx> AsmBuilderMethods<'tcx> for Builder<'a, 'gcc, 'tcx> {
             self.llbb().add_eval(None, self.context.new_call(None, builtin_unreachable, &[]));
         }
 
-        if !options.contains(InlineAsmOptions::NORETURN)
-            && let Some(dest) = dest
-        {
-            self.switch_to_block(dest);
-        }
-
         // Write results to outputs.
         //
         // We need to do this because:
@@ -625,9 +621,23 @@ impl<'a, 'gcc, 'tcx> AsmBuilderMethods<'tcx> for Builder<'a, 'gcc, 'tcx> {
         //
         // Instead, we generate a temporary output variable for each output operand, and then this loop,
         // generates `out_place = tmp_var;` assignments if out_place exists.
-        for op in &outputs {
-            if let Some(place) = op.out_place {
-                OperandValue::Immediate(op.tmp_var.to_rvalue()).store(self, place);
+        //
+        // An asm goto terminates the current block, so the outputs are written in every successor.
+        // With `noreturn`, `dest` is an unreachable block that only exists because GCC requires one.
+        let successors = match dest {
+            Some(dest) => {
+                let fallthrough =
+                    if options.contains(InlineAsmOptions::NORETURN) { None } else { Some(dest) };
+                fallthrough.into_iter().chain(labels.iter().copied()).collect()
+            }
+            None => vec![self.llbb()],
+        };
+        for block in successors {
+            self.switch_to_block(block);
+            for op in &outputs {
+                if let Some(place) = op.out_place {
+                    OperandValue::Immediate(op.tmp_var.to_rvalue()).store(self, place);
+                }
             }
         }
     }
@@ -991,7 +1001,6 @@ impl<'gcc, 'tcx> AsmCodegenMethods<'tcx> for CodegenCx<'gcc, 'tcx> {
                                     // template. Note that we don't need to escape %
                                     // here unlike normal inline assembly.
                                     let string = rustc_codegen_ssa::common::asm_const_to_str(
-                                        self.tcx,
                                         span,
                                         int,
                                         self.layout_of(ty),
@@ -1005,11 +1014,11 @@ impl<'gcc, 'tcx> AsmCodegenMethods<'tcx> for CodegenCx<'gcc, 'tcx> {
                                     let symbol_name = match global_alloc {
                                         GlobalAlloc::Function { instance } => {
                                             let function = get_fn(self, instance);
-                                            self.add_used_function(function);
+                                            self.mark_compiler_used_function(function);
                                             // FIXME(@Amanieu): Additional mangling is needed on
                                             // some targets to add a leading underscore (Mach-O)
                                             // or byte count suffixes (x86 Windows).
-                                            self.tcx.symbol_name(instance)
+                                            self.symbol_name(instance)
                                         }
                                         _ => {
                                             let (_, syms) =
@@ -1020,7 +1029,7 @@ impl<'gcc, 'tcx> AsmCodegenMethods<'tcx> for CodegenCx<'gcc, 'tcx> {
                                             syms.unwrap()
                                         }
                                     };
-                                    template_str.push_str(symbol_name.name);
+                                    template_str.push_str(symbol_name);
 
                                     if offset != Size::ZERO {
                                         let offset =
@@ -1035,7 +1044,7 @@ impl<'gcc, 'tcx> AsmCodegenMethods<'tcx> for CodegenCx<'gcc, 'tcx> {
                             // FIXME(@Amanieu): Additional mangling is needed on
                             // some targets to add a leading underscore (Mach-O).
                             let instance = Instance::mono(self.tcx, def_id);
-                            let name = self.tcx.symbol_name(instance).name;
+                            let name = self.symbol_name(instance);
                             template_str.push_str(name);
                         }
                     }
@@ -1062,7 +1071,7 @@ impl<'gcc, 'tcx> AsmCodegenMethods<'tcx> for CodegenCx<'gcc, 'tcx> {
         // FIXME(@Amanieu): Additional mangling is needed on
         // some targets to add a leading underscore (Mach-O)
         // or byte count suffixes (x86 Windows).
-        self.tcx.symbol_name(instance).name.to_string()
+        self.symbol_name(instance).to_string()
     }
 }
 

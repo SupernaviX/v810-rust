@@ -3,32 +3,10 @@
 #[cfg(test)]
 mod tests;
 
-#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "hurd")))]
-use libc::off_t as off64_t;
-#[cfg(any(target_os = "android", target_os = "linux", target_os = "hurd"))]
-use libc::off64_t;
-
 cfg_select! {
     target_os = "vxworks" => {
         // VxWorks does not have pread/pwrite.
         // See <https://github.com/rust-lang/libc/issues/5328>.
-        pub unsafe fn pread64(
-            _fd: libc::c_int,
-            _buf: *mut libc::c_void,
-            _count: libc::size_t,
-            _offset: off64_t,
-        ) -> libc::ssize_t {
-            -1
-        }
-
-        pub unsafe fn pwrite64(
-            _fd: libc::c_int,
-            _buf: *const libc::c_void,
-            _count: libc::size_t,
-            _offset: off64_t,
-        ) -> libc::ssize_t {
-            -1
-        }
     }
     any(
         all(target_os = "linux", not(target_env = "musl")),
@@ -37,10 +15,10 @@ cfg_select! {
     ) => {
         // Prefer explicit pread64 for 64-bit offset independently of libc
         // #[cfg(gnu_file_offset_bits64)].
-        use libc::{pread64, pwrite64};
+        use libc::{off64_t, pread64, pwrite64};
     }
     _ => {
-        use libc::{pread as pread64, pwrite as pwrite64};
+        use libc::{off_t as off64_t, pread as pread64, pwrite as pwrite64};
     }
 }
 
@@ -83,7 +61,7 @@ const READ_LIMIT: usize = cfg_select! {
     target_vendor = "apple",
     target_os = "cygwin",
 ))]
-const fn max_iov() -> usize {
+pub(crate) const fn max_iov() -> usize {
     libc::IOV_MAX as usize
 }
 
@@ -94,7 +72,7 @@ const fn max_iov() -> usize {
     target_os = "nto",
     target_os = "qnx",
 ))]
-const fn max_iov() -> usize {
+pub(crate) const fn max_iov() -> usize {
     libc::UIO_MAXIOV as usize
 }
 
@@ -115,7 +93,7 @@ const fn max_iov() -> usize {
     target_vendor = "apple",
     target_os = "cygwin",
 )))]
-const fn max_iov() -> usize {
+pub(crate) const fn max_iov() -> usize {
     16 // The minimum value required by POSIX.
 }
 
@@ -171,6 +149,7 @@ impl FileDesc {
             target_os = "vita",
             target_os = "nuttx",
             target_os = "wasi",
+            target_os = "web",
         )))
     }
 
@@ -179,6 +158,7 @@ impl FileDesc {
         (&mut me).read_to_end(buf)
     }
 
+    #[cfg(not(target_os = "vxworks"))]
     pub fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
         cvt(unsafe {
             pread64(
@@ -189,6 +169,11 @@ impl FileDesc {
             )
         })
         .map(|n| n as usize)
+    }
+
+    #[cfg(target_os = "vxworks")]
+    pub fn read_at(&self, _buf: &mut [u8], _offset: u64) -> io::Result<usize> {
+        Err(io::Error::UNSUPPORTED_PLATFORM)
     }
 
     pub fn read_buf(&self, mut cursor: BorrowedCursor<'_, u8>) -> io::Result<()> {
@@ -208,6 +193,7 @@ impl FileDesc {
         Ok(())
     }
 
+    #[cfg(not(target_os = "vxworks"))]
     pub fn read_buf_at(&self, mut cursor: BorrowedCursor<'_, u8>, offset: u64) -> io::Result<()> {
         // SAFETY: `cursor.as_mut()` starts with `cursor.capacity()` writable bytes
         let ret = cvt(unsafe {
@@ -224,6 +210,11 @@ impl FileDesc {
             cursor.advance(ret as usize);
         }
         Ok(())
+    }
+
+    #[cfg(target_os = "vxworks")]
+    pub fn read_buf_at(&self, _cursor: BorrowedCursor<'_, u8>, _offset: u64) -> io::Result<()> {
+        Err(io::Error::UNSUPPORTED_PLATFORM)
     }
 
     #[cfg(any(
@@ -409,9 +400,11 @@ impl FileDesc {
             target_os = "vita",
             target_os = "nuttx",
             target_os = "wasi",
+            target_os = "web",
         )))
     }
 
+    #[cfg(not(target_os = "vxworks"))]
     pub fn write_at(&self, buf: &[u8], offset: u64) -> io::Result<usize> {
         unsafe {
             cvt(pwrite64(
@@ -422,6 +415,11 @@ impl FileDesc {
             ))
             .map(|n| n as usize)
         }
+    }
+
+    #[cfg(target_os = "vxworks")]
+    pub fn write_at(&self, _buf: &[u8], _offset: u64) -> io::Result<usize> {
+        Err(io::Error::UNSUPPORTED_PLATFORM)
     }
 
     #[cfg(any(
@@ -559,86 +557,73 @@ impl FileDesc {
         }
     }
 
-    #[cfg(not(any(
-        target_env = "newlib",
-        target_os = "solaris",
-        target_os = "illumos",
-        target_os = "emscripten",
-        target_os = "fuchsia",
-        target_os = "l4re",
-        target_os = "linux",
-        target_os = "cygwin",
-        target_os = "haiku",
-        target_os = "redox",
-        target_os = "vxworks",
-        target_os = "nto",
-        target_os = "qnx",
-        target_os = "wasi",
-    )))]
     pub fn set_cloexec(&self) -> io::Result<()> {
-        unsafe {
-            cvt(libc::ioctl(self.as_raw_fd(), libc::FIOCLEX))?;
-            Ok(())
-        }
-    }
-    #[cfg(any(
-        all(
-            target_env = "newlib",
-            not(any(target_os = "espidf", target_os = "horizon", target_os = "vita"))
-        ),
-        target_os = "solaris",
-        target_os = "illumos",
-        target_os = "emscripten",
-        target_os = "fuchsia",
-        target_os = "l4re",
-        target_os = "linux",
-        target_os = "cygwin",
-        target_os = "haiku",
-        target_os = "redox",
-        target_os = "vxworks",
-        target_os = "nto",
-        target_os = "qnx",
-        target_os = "wasi",
-    ))]
-    pub fn set_cloexec(&self) -> io::Result<()> {
-        unsafe {
-            let previous = cvt(libc::fcntl(self.as_raw_fd(), libc::F_GETFD))?;
-            let new = previous | libc::FD_CLOEXEC;
-            if new != previous {
-                cvt(libc::fcntl(self.as_raw_fd(), libc::F_SETFD, new))?;
+        cfg_select! {
+            any(
+                all(
+                    target_env = "newlib",
+                    not(any(target_os = "espidf", target_os = "horizon", target_os = "vita"))
+                ),
+                target_os = "solaris",
+                target_os = "illumos",
+                target_os = "emscripten",
+                target_os = "fuchsia",
+                target_os = "l4re",
+                target_os = "linux",
+                target_os = "cygwin",
+                target_os = "haiku",
+                target_os = "redox",
+                target_os = "vxworks",
+                target_os = "nto",
+                target_os = "qnx",
+                target_os = "wasi",
+                target_os = "web",
+            ) => unsafe {
+                // These targets either do not have the ioctl (e.g. newlib, Solarish),
+                // or we prefer fcntl (e.g. on Linux, the ioctl does not work on O_PATH FDs, but
+                // fcntl does).
+                let previous = cvt(libc::fcntl(self.as_raw_fd(), libc::F_GETFD))?;
+                let new = previous | libc::FD_CLOEXEC;
+                if new != previous {
+                    cvt(libc::fcntl(self.as_raw_fd(), libc::F_SETFD, new))?;
+                }
+                Ok(())
+            },
+            any(target_os = "espidf", target_os = "horizon", target_os = "vita") => {
+                // FD_CLOEXEC is not supported in ESP-IDF, Horizon OS and Vita but there's no need to,
+                // because none of them supports spawning processes.
+                Ok(())
             }
-            Ok(())
-        }
-    }
-    #[cfg(any(target_os = "espidf", target_os = "horizon", target_os = "vita"))]
-    pub fn set_cloexec(&self) -> io::Result<()> {
-        // FD_CLOEXEC is not supported in ESP-IDF, Horizon OS and Vita but there's no need to,
-        // because none of them supports spawning processes.
-        Ok(())
-    }
-
-    #[cfg(target_os = "linux")]
-    pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
-        unsafe {
-            let v = nonblocking as libc::c_int;
-            cvt(libc::ioctl(self.as_raw_fd(), libc::FIONBIO, &v))?;
-            Ok(())
+            _ => unsafe {
+                // We generally prefer the ioctl as it is atomic and just a single syscall.
+                cvt(libc::ioctl(self.as_raw_fd(), libc::FIOCLEX))?;
+                Ok(())
+            },
         }
     }
 
-    #[cfg(not(target_os = "linux"))]
     pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
-        unsafe {
-            let previous = cvt(libc::fcntl(self.as_raw_fd(), libc::F_GETFL))?;
-            let new = if nonblocking {
-                previous | libc::O_NONBLOCK
-            } else {
-                previous & !libc::O_NONBLOCK
-            };
-            if new != previous {
-                cvt(libc::fcntl(self.as_raw_fd(), libc::F_SETFL, new))?;
-            }
-            Ok(())
+        cfg_select! {
+            target_os = "linux" => unsafe {
+                // Where possible we prefer a single atomic syscall.
+                // FIXME: in `Socket::set_nonblocking`, we use the ioctl basically everywhere.
+                // Why do we have separate logic for `FileDesc`?
+                let v = nonblocking as libc::c_int;
+                cvt(libc::ioctl(self.as_raw_fd(), libc::FIONBIO, &v))?;
+                Ok(())
+            },
+            _ => unsafe {
+                let previous = cvt(libc::fcntl(self.as_raw_fd(), libc::F_GETFL))?;
+                let new = if nonblocking {
+                    previous | libc::O_NONBLOCK
+                } else {
+                    previous & !libc::O_NONBLOCK
+                };
+                if new != previous {
+                    cvt(libc::fcntl(self.as_raw_fd(), libc::F_SETFL, new))?;
+                }
+                Ok(())
+            },
         }
     }
 

@@ -38,8 +38,8 @@ use crate::core::builder::{
 use crate::core::compiler::Compiler;
 use crate::core::config::TargetSelection;
 use crate::core::config::flags::{Subcommand, get_completion, top_level_help};
+use crate::core::debuggers;
 use crate::core::session::{CLang, Mode};
-use crate::core::{android, debuggers};
 use crate::utils::build_stamp::{self, BuildStamp};
 use crate::utils::exec::{BootstrapCommand, command};
 use crate::utils::helpers::{
@@ -898,6 +898,10 @@ impl CommandLineStep for Priroda {
     fn run(self, builder: &Builder<'_>) {
         let host = builder.sess.host_target;
         let target = self.target;
+        if target != host {
+            builder.info(&format!("skipping Priroda tests for non-host target {target}"));
+            return;
+        }
         let stage = builder.top_stage;
 
         // Priroda tests run under Miri, so reuse the Miri binary and sysroot.
@@ -927,7 +931,8 @@ impl CommandLineStep for Priroda {
 
         cargo.env("MIRI_SYSROOT", &miri_sysroot);
         cargo.env("MIRI_HOST_SYSROOT", &host_sysroot);
-        cargo.env("MIRI_TEST_TARGET", target.rustc_target_arg());
+        // Keep `MIRI_TEST_TARGET` unset so the harness doesn't invoke `rustc` from `PATH`.
+        cargo.env_remove("MIRI_TEST_TARGET");
 
         {
             let _guard = builder.msg_test("priroda", target, target_compiler.stage);
@@ -1071,12 +1076,17 @@ pub struct IntrinsicTest {
     host: TargetSelection,
 }
 
+impl IntrinsicTest {
+    const ALIAS: &'static str = "stdarch-intrinsic-test";
+}
+
 impl CommandLineStep for IntrinsicTest {
     type Output = ();
     const IS_HOST: bool = true;
 
     fn should_run(run: ShouldRun<'_>) -> ShouldRun<'_> {
-        run.alias("intrinsic-test")
+        // Not using a path since we don't want this to be part of `./x test library`.
+        run.alias(Self::ALIAS)
     }
 
     fn is_default_step(_builder: &Builder<'_>) -> bool {
@@ -1087,12 +1097,12 @@ impl CommandLineStep for IntrinsicTest {
         let target = run.target;
         let builder = run.builder;
 
-        let is_explicit =
-            builder.config.paths.iter().any(|p| p.to_string_lossy() == "intrinsic-test");
+        let is_explicit = builder.config.paths.iter().any(|p| p.to_string_lossy() == Self::ALIAS);
 
         if target.contains("x86_64-unknown-linux") && builder.config.sde.is_none() && is_explicit {
             panic!(
-                "SDE is required to run intrinsic-test. Please configure `build.sde` in config.toml."
+                "SDE is required to run {}. Please configure `build.sde` in config.toml.",
+                Self::ALIAS
             );
         }
 
@@ -1300,6 +1310,7 @@ impl CommandLineStep for StdarchGenCheck {
         run_gen("-p", "stdarch-gen-loongarch", &[OsStr::new("lsx")]);
         run_gen("-p", "stdarch-gen-loongarch", &[OsStr::new("lasx")]);
         run_gen("-p", "stdarch-gen-hexagon", &[]);
+        run_gen("-p", "stdarch-gen-riscv", &[]);
     }
 }
 
@@ -2394,6 +2405,12 @@ NOTE: if you're sure you want to do this, please open an issue as to why. In the
             builder.ensure(compile::Rustc::new(test_compiler, target));
         }
 
+        let lint_driver_compiler = query_compiler.unwrap_or(test_compiler);
+        if suite == "ui-fulldeps" {
+            builder.std(lint_driver_compiler, target);
+            builder.std(lint_driver_compiler, lint_driver_compiler.host);
+        }
+
         // Build the standard library for wasm32-wasip2 (current target for wasm proc macros).
         if builder.config.wasm_proc_macros {
             builder.ensure(compile::Std::new(
@@ -2467,6 +2484,17 @@ NOTE: if you're sure you want to do this, please open an issue as to why. In the
         cmd.arg("--compile-lib-path").arg(builder.rustc_libdir(test_compiler));
         cmd.arg("--run-lib-path").arg(builder.sysroot_target_libdir(test_compiler, target));
         cmd.arg("--rustc-path").arg(builder.rustc(test_compiler));
+        if suite == "ui-fulldeps" {
+            let lint_driver: PathBuf = builder
+                .ensure(tool::CompiletestLintDriver {
+                    compiler: test_compiler,
+                    target: test_compiler.host,
+                })
+                .tool_path;
+            cmd.arg("--rustc-lint-driver-path").arg(lint_driver);
+            cmd.arg("--rustc-lint-driver-lib-path").arg(builder.rustc_libdir(lint_driver_compiler));
+            cmd.arg("--rustc-lint-driver-sysroot").arg(builder.sysroot(lint_driver_compiler));
+        }
         if let Some(query_compiler) = query_compiler {
             cmd.arg("--query-rustc-path").arg(builder.rustc(query_compiler));
             cmd.arg("--query-rustc-lib-path").arg(builder.rustc_libdir(query_compiler));
@@ -2744,21 +2772,12 @@ Please disable assertions with `rust.debug-assertions = false`.
             builder.config.python.as_ref().expect("python is required for running rustdoc tests"),
         );
 
-        // Discover and set some flags related to running tests on Android targets.
-        let android = android::discover_android(builder, target);
-        if let Some(android::Android { adb_path, adb_test_dir, android_cross_path }) = &android {
-            cmd.arg("--adb-path").arg(adb_path);
-            cmd.arg("--adb-test-dir").arg(adb_test_dir);
-            cmd.arg("--android-cross-path").arg(android_cross_path);
-        }
-
         if mode == CompiletestMode::Debuginfo {
             if let Some(debuggers::Cdb { cdb }) = debuggers::discover_cdb(target) {
                 cmd.arg("--cdb").arg(cdb);
             }
 
-            if let Some(debuggers::Gdb { gdb }) = debuggers::discover_gdb(builder, android.as_ref())
-            {
+            if let Some(debuggers::Gdb { gdb }) = debuggers::discover_gdb(builder) {
                 cmd.arg("--gdb").arg(gdb);
             }
 
@@ -2974,6 +2993,10 @@ Please disable assertions with `rust.debug-assertions = false`.
             // Note that if we encounter `PATH` we make sure to append to our own `PATH`
             // rather than stomp over it.
             if !builder.config.dry_run() && target.is_msvc() {
+                // Update VSCMD_ARG_TGT_ARCH when cross compiling to i686-msvc
+                if std::env::var_os("VSCMD_ARG_TGT_ARCH").is_some() && target.contains("i686") {
+                    cmd.env("VSCMD_ARG_TGT_ARCH", "x86");
+                }
                 for (k, v) in builder.cc[&target].env() {
                     if k != "PATH" {
                         cmd.env(k, v);
@@ -3395,9 +3418,6 @@ fn markdown_test(builder: &Builder<'_>, compiler: Compiler, markdown: &Path) -> 
     builder.do_if_verbose(|| println!("doc tests for: {}", markdown.display()));
     let mut cmd = builder.rustdoc_cmd(compiler);
     builder.add_rust_test_threads(&mut cmd);
-    // FIXME(#160895): While the new solver is enabled by default on nightly,
-    // we don't want to use it in our tests for now.
-    cmd.arg("-Znext-solver=coherence");
     // allow for unstable options such as new editions
     cmd.arg("-Z");
     cmd.arg("unstable-options");
@@ -3470,7 +3490,7 @@ impl CommandLineStep for CrateLibrustc {
 ///
 /// Returns whether the test succeeded.
 fn run_cargo_test<'a>(
-    mut cargo: builder::Cargo,
+    cargo: builder::Cargo,
     libtest_args: &[&str],
     crates: &[String],
     description: impl Into<Option<&'a str>>,
@@ -3483,10 +3503,6 @@ fn run_cargo_test<'a>(
         Mode::Std => compiler.stage,
         _ => compiler.stage + 1,
     };
-
-    // FIXME(#160895): While the new solver is enabled by default on nightly,
-    // we don't want to use it in our tests for now.
-    cargo.rustdocflag("-Znext-solver=coherence");
 
     let mut cargo = prepare_cargo_test(cargo, libtest_args, crates, target, builder);
     let _time = helpers::timeit(builder);

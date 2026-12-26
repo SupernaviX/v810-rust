@@ -134,7 +134,7 @@ pub fn compute_applicable_impls_for_diagnostics<'tcx>(
 
     let mut ambiguities = Vec::new();
 
-    tcx.for_each_relevant_impl(
+    tcx.for_each_impl_reject_via_simplified_self_ty(
         obligation.predicate.def_id(),
         obligation.predicate.skip_binder().trait_ref.self_ty(),
         |impl_def_id| {
@@ -157,7 +157,7 @@ pub fn compute_applicable_impls_for_diagnostics<'tcx>(
         {
             let kind = clause.kind();
             if let ty::ClauseKind::Trait(trait_pred) = kind.skip_binder()
-                && param_env_candidate_may_apply(kind.rebind(trait_pred))
+                && infcx.probe(|_| param_env_candidate_may_apply(kind.rebind(trait_pred)))
             {
                 if kind.rebind(trait_pred.trait_ref)
                     == ty::Binder::dummy(ty::TraitRef::identity(tcx, trait_pred.def_id()))
@@ -197,7 +197,9 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
             }
             ty::PredicateKind::Clause(ty::ClauseKind::ConstArgHasType(ct, _)) => Some(ct.into()),
             ty::PredicateKind::Subtype(data) => Some(data.a.into()),
-            ty::PredicateKind::NormalizesTo(data) if data.term.is_infer() => Some(data.term),
+            ty::PredicateKind::SelectAssocCandidate(data) if data.term.is_infer() => {
+                Some(data.term)
+            }
             _ => None,
         }
     }
@@ -654,7 +656,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
                     true,
                 ),
 
-            ty::PredicateKind::NormalizesTo(ty::NormalizesTo { alias, term })
+            ty::PredicateKind::SelectAssocCandidate(ty::SelectAssocCandidate { alias, term })
                 if term.is_infer() =>
             {
                 if let Some(e) = self.tainted_by_errors() {

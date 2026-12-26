@@ -18,12 +18,10 @@ fn gcc_features_by_flags(sess: &EarlySession, features: &mut Vec<String>) {
     // FIXME: LLVM also sets +reserve-x18 here under some conditions.
 }
 
-/// The list of GCC features computed from CLI flags (`-Ctarget-cpu`, `-Ctarget-feature`,
-/// `--target` and similar).
-///
-/// If `for_cfg` is `true`, only the features implied by `--target` are included, to configure the
-/// target info that populates [`rustc_codegen_ssa::TargetConfig`].
-pub(crate) fn global_gcc_features(sess: &EarlySession, for_cfg: bool) -> Vec<String> {
+/// The list of GCC features computed from the target itself as well as from `-Ctarget-cpu` and from
+/// `-C` flags that under the hood are mapped to target features in GCC. Does NOT include the
+/// features in `-Ctarget-feature`!
+pub(crate) fn base_gcc_features(sess: &EarlySession) -> Vec<String> {
     // Features that come earlier are overridden by conflicting features later in the string.
     // Typically we'll want more explicit settings to override the implicit ones, so:
     //
@@ -44,30 +42,11 @@ pub(crate) fn global_gcc_features(sess: &EarlySession, for_cfg: bool) -> Vec<Str
     // should be taken in cases like these.
     let mut features = vec![];
 
-    let mut extend_backend_features = |feature: &str, enable: bool| {
-        // We run through `to_gcc_features` when
-        // passing requests down to GCC. This means that all in-language
-        // features also work on the command line instead of having two
-        // different names when the GCC name and the Rust name differ.
-        features.extend(
-            to_gcc_features(&sess.target, feature)
-                .iter()
-                .flat_map(|feat| to_gcc_features(&sess.target, feat).into_iter())
-                .map(|feature| if !enable { format!("-{}", feature) } else { feature.to_string() }),
-        );
-    };
-
     // Features implied by an implicit or explicit `--target`.
-    target_features::target_spec_to_backend_features(sess, &mut extend_backend_features);
-
-    // `internal_target_features` applies -Ctarget-features itself, and GCC has no options for the
-    // features implied by other flags (e.g. retpoline), which would break the target info.
-    if for_cfg {
-        return features;
-    }
-
-    // -Ctarget-features
-    target_features::flag_to_backend_features(sess, extend_backend_features);
+    target_features::target_spec_to_backend_features(
+        sess,
+        extend_with_gcc_features_for_rust_feature(sess, &mut features),
+    );
 
     gcc_features_by_flags(sess, &mut features);
 
@@ -118,6 +97,28 @@ pub fn to_gcc_features<'a>(target: &Target, s: &'a str) -> SmallVec<[&'a str; 2]
         (&Arch::AArch64, "sve2-sha3") => smallvec!["sve2-sha3", "neon"],
         (&Arch::AArch64, "sve2-bitperm") => smallvec!["sve2-bitperm", "neon"],
         (_, s) => smallvec![s],
+    }
+}
+
+/// Extends the given list of target features with the GCC target features that correspond
+/// to the given Rust target feature.
+/// This is written in curried style (returning a closure) so that it can be easily used with
+/// `target_spec_to_backend_features` and `flag_to_backend_features`.
+pub(crate) fn extend_with_gcc_features_for_rust_feature(
+    sess: &EarlySession,
+    gcc_features: &mut Vec<String>,
+) -> impl FnMut(/* rust_feature */ &str, /* enable */ bool) {
+    |rust_feature, enable| {
+        // We run through `to_gcc_features` when
+        // passing requests down to GCC. This means that all in-language
+        // features also work on the command line instead of having two
+        // different names when the GCC name and the Rust name differ.
+        gcc_features.extend(
+            to_gcc_features(&sess.target, rust_feature)
+                .iter()
+                .flat_map(|feat| to_gcc_features(&sess.target, feat).into_iter())
+                .map(|feature| if !enable { format!("-{}", feature) } else { feature.to_string() }),
+        );
     }
 }
 
@@ -228,6 +229,19 @@ fn handle_native(name: &str) -> Cow<'_, str> {
     unimplemented!();
 }
 
+pub(crate) fn target_cpu_option(sess: &EarlySession) -> Option<String> {
+    let cpu = target_cpu(sess);
+    if cpu == "generic" {
+        return None;
+    }
+
+    // Alpha GCC rejects `-march=ev56` and uses `-mcpu=ev56` to select the instruction set
+    // and scheduling model for that processor.
+    // FIXME: Use Arch::Alpha once the pinned rustc includes the Alpha target.
+    let option = if sess.target.arch.desc() == "alpha" { "-mcpu" } else { "-march" };
+    Some(format!("{option}={cpu}"))
+}
+
 pub fn target_cpu(sess: &EarlySession) -> Cow<'_, str> {
     match sess.opts.cg.target_cpu {
         Some(ref name) => handle_native(name),
@@ -235,10 +249,19 @@ pub fn target_cpu(sess: &EarlySession) -> Cow<'_, str> {
     }
 }
 
+pub(crate) fn default_target_options(arch: &Arch) -> &'static [&'static str] {
+    match *arch {
+        Arch::X86 | Arch::X86_64 => &["-masm=intel"],
+        // FIXME: Use Arch::Alpha once the pinned rustc includes the Alpha target.
+        _ if arch.desc() == "alpha" => &["-mieee"],
+        _ => &[],
+    }
+}
+
 pub fn new_context<'gcc>(sess: &Session) -> Context<'gcc> {
     let context = Context::default();
-    if matches!(sess.target.arch, Arch::X86 | Arch::X86_64) {
-        context.add_command_line_option("-masm=intel");
+    for &option in default_target_options(&sess.target.arch) {
+        context.add_command_line_option(option);
     }
     #[cfg(feature = "master")]
     {
@@ -276,7 +299,7 @@ pub fn new_context<'gcc>(sess: &Session) -> Context<'gcc> {
         context.add_command_line_option("-mavx");
     }
 
-    add_feature_options(&context, &sess.target.arch, &sess.global_backend_features);
+    add_feature_options(&context, &sess.target.arch, &sess.backend_target_features);
 
     for arg in &sess.opts.cg.llvm_args {
         context.add_command_line_option(arg);
@@ -336,9 +359,13 @@ pub fn new_context<'gcc>(sess: &Session) -> Context<'gcc> {
 
     add_pic_option(&context, sess.relocation_model());
 
-    let target_cpu = target_cpu(sess);
-    if target_cpu != "generic" {
-        context.add_command_line_option(format!("-march={}", target_cpu));
+    if let Some(option) = target_cpu_option(sess) {
+        context.add_command_line_option(&option);
+        // NOTE: we use both add_command_line_option and add_driver_option because the former
+        // only reaches the compiler, while the driver is what runs the assembler: without
+        // the CPU option there, it assembles for the CPU GCC was configured for (e.g. 68020 for
+        // m68k-linux) and can emit instructions the target CPU lacks (e.g. bra.l on a 68000).
+        context.add_driver_option(&option);
     }
 
     if sess.opts.unstable_opts.function_sections.unwrap_or(sess.target.function_sections) {

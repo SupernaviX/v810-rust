@@ -232,6 +232,8 @@ declare_features! (
     (internal, allow_internal_unstable, "1.0.0", None),
     /// Allows using anonymous lifetimes in argument-position impl-trait.
     (unstable, anonymous_lifetime_in_impl_trait, "1.63.0", None),
+    /// Allows `cfg(target_c_char = "...")`, `cfg(target_c_int = "...")`, etc.
+    (internal, cfg_c_types, "1.102.0", None),
     /// Allows checking whether or not the backend correctly supports unstable float types.
     (internal, cfg_target_has_reliable_f16_f128, "1.88.0", None),
     /// Allows checking whether or not the backend correctly supports the unstable `f16b` type.
@@ -386,10 +388,12 @@ declare_features! (
     (unstable, asm_experimental_reg, "1.85.0", Some(133416)),
     /// Allows using `label` operands in inline assembly together with output operands.
     (unstable, asm_goto_with_outputs, "1.85.0", Some(119364)),
+    /// Allows using thin `NonNull` pointer input operands in inline assembly.
+    (unstable, asm_nonnull_inputs, "1.102.0", Some(166132)),
     /// Allows the `may_unwind` option in inline assembly.
     (unstable, asm_unwind, "1.58.0", Some(93334)),
     /// Allows `_` for the name of associated constants.
-    (unstable, associated_const_underscore, "CURRENT_RUSTC_VERSION", Some(158944)),
+    (unstable, associated_const_underscore, "1.102.0", Some(158944)),
     /// Allows associated type defaults.
     (unstable, associated_type_defaults, "1.2.0", Some(29661)),
     /// Allows implementing `AsyncDrop`.
@@ -521,6 +525,8 @@ declare_features! (
     (incomplete, explicit_tail_calls, "1.72.0", Some(112788)),
     /// Allows using `#[export_stable]` which indicates that an item is exportable.
     (incomplete, export_stable, "1.88.0", Some(139939)),
+    /// Externally implementable items with default impls
+    (incomplete, extern_item_default_impls, "1.102.0", Some(125418)),
     /// Externally implementable items
     (incomplete, extern_item_impls, "1.94.0", Some(125418)),
     /// Allows defining `extern type`s.
@@ -614,6 +620,8 @@ declare_features! (
     /// Allows using `#[link(kind = "link-arg", name = "...")]`
     /// to pass custom arguments to the linker.
     (unstable, link_arg_attribute, "1.76.0", Some(99427)),
+    /// Allows annotating pointer and length parameters for buffer length lints.
+    (unstable, lint_c_buffer_length, "1.102.0", Some(162563)),
     /// Target features on loongarch.
     (unstable, loongarch_target_feature, "1.73.0", Some(150252)),
     /// Allows use of loop optimization hints via attributes.
@@ -655,7 +663,7 @@ declare_features! (
     /// Allows `move(expr)` in closures.
     (incomplete, move_expr, "1.97.0", Some(155050)),
     /// The `Move` autotrait.
-    (incomplete, move_trait, "CURRENT_RUSTC_VERSION", Some(149607)),
+    (incomplete, move_trait, "1.102.0", Some(149607)),
     /// The `movrs` target feature on x86.
     (unstable, movrs_target_feature, "1.88.0", Some(137976)),
     /// Allows the `multiple_supertrait_upcastable` lint.
@@ -687,7 +695,7 @@ declare_features! (
     /// Allows `for<T>` binders in where-clauses
     (incomplete, non_lifetime_binders, "1.69.0", Some(108185)),
     /// Target features on nvptx.
-    (unstable, nvptx_target_feature, "1.91.0", Some(150254)),
+    (unstable, nvptx_target_feature, "1.91.0", Some(141468)),
     /// Allows using enums in offset_of!
     (unstable, offset_of_enum, "1.75.0", Some(120141)),
     /// Allows using fields with slice type in offset_of!

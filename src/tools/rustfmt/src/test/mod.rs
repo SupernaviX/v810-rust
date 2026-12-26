@@ -3,11 +3,10 @@ use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::iter::Peekable;
 use std::mem;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::str::{Chars, FromStr};
+use std::str::FromStr;
 use std::thread;
 
 use crate::config::{Color, Config, EmitMode, FileName, NewlineStyle};
@@ -51,6 +50,9 @@ const FILE_SKIP_LIST: &[&str] = &[
     "cfg_mod/foo.rs",
     "cfg_mod/wasm32.rs",
     "skip/foo.rs",
+    // BUG rustfmt#7238: empty file formatting on Windows is not idempotent
+    #[cfg(windows)]
+    "empty_file.rs",
 ];
 
 fn init_log() {
@@ -394,10 +396,8 @@ fn assert_output(source: &Path, expected_filename: &Path) {
         .read_to_string(&mut expected_text)
         .expect("Failed reading target");
 
-    let compare = make_diff(&expected_text, &output, DIFF_CONTEXT_SIZE);
-    if !compare.is_empty() {
-        let mut failures = HashMap::new();
-        failures.insert(source.to_owned(), compare);
+    if let Some(diff) = Diff::from_output(&expected_text, &output) {
+        let failures = HashMap::from([(source.to_owned(), diff)]);
         print_mismatches_default_message(failures);
         panic!("Text does not match expected output");
     }
@@ -441,10 +441,8 @@ fn assert_stdin_output(
         .expect("Failed reading target");
 
     let output = String::from_utf8(buf).unwrap();
-    let compare = make_diff(&expected_text, &output, DIFF_CONTEXT_SIZE);
-    if !compare.is_empty() {
-        let mut failures = HashMap::new();
-        failures.insert(source.to_owned(), compare);
+    if let Some(diff) = Diff::from_output(&expected_text, &output) {
+        let failures = HashMap::from([(source.to_owned(), diff)]);
         print_mismatches_default_message(failures);
         panic!("Text does not match expected output");
     }
@@ -487,7 +485,7 @@ fn self_tests() {
         files.push(path);
     }
     // for crates that need to be included but lies outside src
-    let external_crates = vec!["check_diff", "config_proc_macro", "ci"];
+    let external_crates = vec!["diff_check", "config_proc_macro", "ci"];
     for external_crate in external_crates {
         let mut path = PathBuf::from(external_crate);
         path.push("src");
@@ -553,7 +551,7 @@ fn format_files_find_new_files_via_cfg_if() {
             mem::swap(&mut session.source_file, &mut source_file);
 
             for (filename, text) in source_file {
-                if let FileName::Real(ref filename) = filename {
+                if let FileName::Real(filename) = filename {
                     write_result.insert(filename.to_owned(), text);
                 }
             }
@@ -563,7 +561,7 @@ fn format_files_find_new_files_via_cfg_if() {
             write_result.len(),
             "Should have uncovered an extra file (format_me_please.rs) via lib.rs"
         );
-        assert!(handle_result(write_result, None).is_ok());
+        assert!(compare_result(write_result, None).is_ok());
     });
 }
 
@@ -592,7 +590,7 @@ fn format_files_find_new_files_via_cfg_select() {
             mem::swap(&mut session.source_file, &mut source_file);
 
             for (filename, text) in source_file {
-                if let FileName::Real(ref filename) = filename {
+                if let FileName::Real(filename) = filename {
                     write_result.insert(filename.to_owned(), text);
                 }
             }
@@ -602,7 +600,7 @@ fn format_files_find_new_files_via_cfg_select() {
             write_result.len(),
             "Should have uncovered an extra file (format_me_please_x.rs) via lib.rs"
         );
-        assert!(handle_result(write_result, None).is_ok());
+        assert!(compare_result(write_result, None).is_ok());
     });
 }
 
@@ -843,13 +841,13 @@ fn check_files(files: Vec<PathBuf>, opt_config: &Option<PathBuf>) -> (Vec<Format
         debug!("Testing '{}'...", file_name.display());
 
         match idempotent_check(&file_name, opt_config) {
-            Ok(ref report) if report.has_warnings() => {
-                print!("{}", FormatReportFormatterBuilder::new(report).build());
+            Ok(report) if report.has_warnings() => {
+                print!("{}", FormatReportFormatterBuilder::new(&report).build());
                 fails += 1;
             }
             Ok(report) => reports.push(report),
             Err(err) => {
-                if let IdempotentCheckError::Mismatch(msg) = err {
+                if let IdempotentCheckError::Mismatches(msg) = err {
                     print_mismatches_default_message(msg);
                 }
                 fails += 1;
@@ -862,11 +860,24 @@ fn check_files(files: Vec<PathBuf>, opt_config: &Option<PathBuf>) -> (Vec<Format
     (reports, count, fails)
 }
 
-fn print_mismatches_default_message(result: HashMap<PathBuf, Vec<Mismatch>>) {
-    for (file_name, diff) in result {
-        let mismatch_msg_formatter =
-            |line_num| format!("\nMismatch at {}:{}:", file_name.display(), line_num);
-        print_diff(diff, &mismatch_msg_formatter, &Default::default());
+fn print_mismatches_default_message(result: HashMap<PathBuf, Diff>) {
+    for (file_name, mismatch) in result {
+        match mismatch {
+            Diff::Mismatches(diff) => {
+                let mismatch_msg_formatter =
+                    |line_num| format!("\nMismatch at {}:{}:", file_name.display(), line_num);
+                print_diff(diff, &mismatch_msg_formatter, &Default::default());
+            }
+            Diff::LineEndings() => {
+                let color = Config::default().color();
+                let mut writer = OutputWriter::new(color);
+                let msg = format!(
+                    "{}: line endings mismatch (maybe missing carriage returns?)",
+                    file_name.display()
+                );
+                writer.writeln(&msg, Some(term::color::RED));
+            }
+        }
     }
 
     if let Some(mut t) = term::stdout() {
@@ -958,8 +969,27 @@ fn format_file<P: Into<PathBuf>>(filepath: P, config: Config) -> (bool, SourceFi
     (parsing_errors, source_file, result)
 }
 
+enum Diff {
+    Mismatches(Vec<Mismatch>),
+    LineEndings(),
+}
+
+impl Diff {
+    fn from_output(expected: &str, got: &str) -> Option<Self> {
+        if expected == got {
+            return None;
+        }
+        let mismatches = make_diff(expected, got, DIFF_CONTEXT_SIZE);
+        if mismatches.is_empty() {
+            Some(Self::LineEndings())
+        } else {
+            Some(Self::Mismatches(mismatches))
+        }
+    }
+}
+
 enum IdempotentCheckError {
-    Mismatch(HashMap<PathBuf, Vec<Mismatch>>),
+    Mismatches(HashMap<PathBuf, Diff>),
     Parse,
 }
 
@@ -984,7 +1014,7 @@ fn idempotent_check(
     opt_config: &Option<PathBuf>,
 ) -> Result<FormatReport, IdempotentCheckError> {
     let sig_comments = read_significant_comments(filename).expect("config should be valid");
-    let config = if let Some(ref config_file_path) = opt_config {
+    let config = if let Some(config_file_path) = opt_config {
         let (edition, style_edition, version) = get_editions_from_comments(&sig_comments);
         Config::from_toml_path(config_file_path, edition, style_edition, version)
             .expect("`rustfmt.toml` not found")
@@ -998,14 +1028,14 @@ fn idempotent_check(
 
     let mut write_result = HashMap::new();
     for (filename, text) in source_file {
-        if let FileName::Real(ref filename) = filename {
+        if let FileName::Real(filename) = filename {
             write_result.insert(filename.to_owned(), text);
         }
     }
 
-    let target = sig_comments.get("target").map(|x| &(*x)[..]);
+    let target = sig_comments.get("target").map(String::as_str);
 
-    handle_result(write_result, target).map(|_| format_report)
+    compare_result(write_result, target).map(|_| format_report)
 }
 
 // Reads test config file using the supplied (optional) file name. If there's no file name or the
@@ -1094,9 +1124,13 @@ fn read_significant_comments(file_name: &Path) -> Result<HashMap<String, String>
         .collect()
 }
 
-// Compares output to input.
-// TODO: needs a better name, more explanation.
-fn handle_result(
+// compares the formatted result to an expected target by diffing each output against `target`.
+// If `target` is None then each formatted result is compared against:
+//  - tests/target/..., if the formatted result is from tests/source..., otherwise,
+//  - the original source of the result, i.e. an idempotence test
+// If the `RUSTC_BLESS` environment variable is set and there is a diff, then the formatted text
+// will be written to the target file.
+fn compare_result(
     result: HashMap<PathBuf, String>,
     target: Option<&str>,
 ) -> Result<(), IdempotentCheckError> {
@@ -1105,33 +1139,24 @@ fn handle_result(
     for (file_name, fmt_text) in result {
         // If file is in tests/source, compare to file with same name in tests/target.
         let target = get_target(&file_name, target);
-        let open_error = format!("couldn't open target {target:?}");
-        let mut f = fs::File::open(&target).expect(&open_error);
+        let mut f = fs::File::open(&target).expect(&format!("couldn't open target {target:?}"));
 
         let mut text = String::new();
-        let read_error = format!("failed reading target {target:?}");
-        f.read_to_string(&mut text).expect(&read_error);
+        f.read_to_string(&mut text)
+            .expect(&format!("failed reading target {target:?}"));
 
-        // Ignore LF and CRLF difference for Windows.
-        if !string_eq_ignore_newline_repr(&fmt_text, &text) {
+        if let Some(diff) = Diff::from_output(&text, &fmt_text) {
             if std::env::var_os("RUSTC_BLESS").is_some_and(|v| v != "0") {
                 std::fs::write(target, fmt_text).unwrap();
                 continue;
             }
-            let diff = make_diff(&text, &fmt_text, DIFF_CONTEXT_SIZE);
-            assert!(
-                !diff.is_empty(),
-                "Empty diff? Maybe due to a missing a newline at the end of a file?"
-            );
             failures.insert(file_name, diff);
         }
     }
 
-    if failures.is_empty() {
-        Ok(())
-    } else {
-        Err(IdempotentCheckError::Mismatch(failures))
-    }
+    failures
+        .is_empty()
+        .ok_or(IdempotentCheckError::Mismatches(failures))
 }
 
 // Maps source file paths to their target paths.
@@ -1148,11 +1173,9 @@ fn get_target(file_name: &Path, target: Option<&str>) -> PathBuf {
                 target_file_name.push(c.as_os_str());
             }
         }
-        if let Some(replace_name) = target {
-            target_file_name.with_file_name(replace_name)
-        } else {
-            target_file_name
-        }
+        target
+            .map(|t| target_file_name.with_file_name(t))
+            .unwrap_or(target_file_name)
     } else {
         // This is either and idempotence check or a self check.
         file_name.to_owned()
@@ -1184,45 +1207,6 @@ fn rustfmt_diff_no_diff_test() {
     init_log();
     let diff = make_diff("a\nb\nc\nd", "a\nb\nc\nd", 3);
     assert_eq!(diff, vec![]);
-}
-
-// Compare strings without distinguishing between CRLF and LF
-fn string_eq_ignore_newline_repr(left: &str, right: &str) -> bool {
-    let left = CharsIgnoreNewlineRepr(left.chars().peekable());
-    let right = CharsIgnoreNewlineRepr(right.chars().peekable());
-    left.eq(right)
-}
-
-struct CharsIgnoreNewlineRepr<'a>(Peekable<Chars<'a>>);
-
-impl<'a> Iterator for CharsIgnoreNewlineRepr<'a> {
-    type Item = char;
-
-    fn next(&mut self) -> Option<char> {
-        self.0.next().map(|c| {
-            if c == '\r' {
-                if *self.0.peek().unwrap_or(&'\0') == '\n' {
-                    self.0.next();
-                    '\n'
-                } else {
-                    '\r'
-                }
-            } else {
-                c
-            }
-        })
-    }
-}
-
-#[test]
-fn string_eq_ignore_newline_repr_test() {
-    init_log();
-    assert!(string_eq_ignore_newline_repr("", ""));
-    assert!(!string_eq_ignore_newline_repr("", "abc"));
-    assert!(!string_eq_ignore_newline_repr("abc", ""));
-    assert!(string_eq_ignore_newline_repr("a\nb\nc\rd", "a\nb\r\nc\rd"));
-    assert!(string_eq_ignore_newline_repr("a\r\n\r\n\r\nb", "a\n\n\nb"));
-    assert!(!string_eq_ignore_newline_repr("a\r\nbcd", "a\nbcdefghijk"));
 }
 
 struct TempFile {

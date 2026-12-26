@@ -14,9 +14,9 @@ use rustc_infer::infer::{self, BoundRegionConversionTime, InferCtxt, TyCtxtInfer
 use rustc_infer::traits::{TraitErrors, util};
 use rustc_middle::ty::error::{ExpectedFound, TypeError};
 use rustc_middle::ty::{
-    self, BottomUpFolder, CallerBoundsIterator, GenericArgs, GenericParamDefKind, Generics, Ty,
-    TyCtxt, TypeFoldable, TypeFolder, TypeSuperFoldable, TypeVisitable, TypeVisitableExt,
-    TypeVisitor, TypingMode, Unnormalized, Upcast,
+    self, BottomUpFolder, GenericArgs, GenericParamDefKind, Generics, Ty, TyCtxt, TypeFoldable,
+    TypeFolder, TypeSuperFoldable, TypeVisitable, TypeVisitableExt, TypeVisitor, TypingMode,
+    Unnormalized, Upcast,
 };
 use rustc_span::{BytePos, DUMMY_SP, Span, bug, kw, span_bug};
 use rustc_trait_selection::error_reporting::InferCtxtErrorExt;
@@ -238,7 +238,6 @@ fn compare_method_clause_entailment<'tcx>(
 
     let hybrid_clauses = hybrid_clauses.into_iter().map(Unnormalized::skip_norm_wip);
     let normalize_cause = traits::ObligationCause::misc(impl_m_span, impl_m_def_id);
-    let param_env = ty::ParamEnv::new(tcx, hybrid_clauses);
     // NOTE(-Zhigher-ranked-assumptions): The `hybrid_preds`
     // should be well-formed. However, using them may result in
     // region errors as we currently don't track placeholder
@@ -253,7 +252,8 @@ fn compare_method_clause_entailment<'tcx>(
     // should be due to missing implied bounds.
     //
     // cc trait-system-refactor-initiative/issues/166.
-    let param_env = traits::normalize_param_env_or_error(tcx, param_env, normalize_cause);
+    let param_env =
+        traits::normalize_param_env_or_error(tcx, hybrid_clauses.collect(), normalize_cause);
     debug!(?param_env);
 
     let infcx = &tcx.infer_ctxt().build(TypingMode::non_body_analysis());
@@ -494,10 +494,9 @@ pub(super) fn collect_return_position_impl_trait_in_trait_tys<'tcx>(
         .into_iter()
         .chain(tcx.clauses_of(trait_m.def_id).instantiate_own(tcx, trait_to_impl_args))
         .map(|(clause, _)| clause.skip_norm_wip());
-    let param_env = ty::ParamEnv::new(tcx, hybrid_clauses);
     let param_env = traits::normalize_param_env_or_error(
         tcx,
-        param_env,
+        hybrid_clauses.collect(),
         ObligationCause::misc(tcx.def_span(impl_m_def_id), impl_m_def_id),
     );
 
@@ -830,7 +829,7 @@ where
     }
 
     fn fold_ty(&mut self, ty: Ty<'tcx>) -> Ty<'tcx> {
-        if let &ty::Alias(_, ty::AliasTy { kind: ty::Projection { def_id }, args: proj_args, .. }) =
+        if let ty::Alias(_, ty::AliasTy { kind: ty::Projection { def_id }, args: proj_args, .. }) =
             ty.kind()
             && self.cx().is_impl_trait_in_trait(def_id)
         {
@@ -934,7 +933,7 @@ impl<'tcx> ty::FallibleTypeFolder<TyCtxt<'tcx>> for RemapHiddenTyRegions<'tcx> {
         } else {
             let guar = match region.opt_param_def_id(self.tcx, self.impl_m_def_id) {
                 Some(def_id) => {
-                    let return_span = if let &ty::Alias(
+                    let return_span = if let ty::Alias(
                         _,
                         ty::AliasTy { kind: ty::Opaque { def_id: opaque_ty_def_id }, .. },
                     ) = self.ty.kind()
@@ -987,7 +986,7 @@ where
     if is_self_ty(self_arg_ty) {
         "self".to_owned()
     } else if let ty::Ref(_, ty, mutbl) = self_arg_ty.kind()
-        && is_self_ty(*ty)
+        && is_self_ty(ty)
     {
         match mutbl {
             hir::Mutability::Not => "&self".to_owned(),
@@ -1094,7 +1093,7 @@ fn report_trait_method_mismatch<'tcx>(
         // The expected type corresponds to a type parameter, which migh thave a default type or
         // have been explicitly set in the `impl` with a different type.
         && let generics = tcx.generics_of(trait_m.def_id)
-        && let param = generics.type_param(*param, tcx)
+        && let param = generics.type_param(param, tcx)
         && let GenericParamDefKind::Type { has_default: true, .. } = param.kind
     {
         context.push(tcx.def_span(trait_m.container_id(tcx)).shrink_to_lo());
@@ -2298,16 +2297,27 @@ pub(super) fn compare_const_directness<'tcx>(
     }
 
     let guar = if trait_is_gca {
-        tcx.dcx()
-            .struct_span_err(
+        let diag = if tcx.features().gca_macroless_items() {
+            // When `#![feature(gca_macroless_items)]` is enabled,
+            // expressions that are allowed in `gca!` are considered to be direct.
+            // We are here because the expression is not allowed in `gca!`.
+            let err = "the expression of this associated constant was unable to be \
+                treated as a gca constant";
+            let note = "`#![feature(gca_macroless_items)]` only supports expressions \
+                that are allowed in `gca!`";
+            tcx.dcx().struct_span_err(tcx.def_span(impl_const_item.def_id), err).with_note(note)
+        } else {
+            tcx.dcx().struct_span_err(
                 tcx.def_span(impl_const_item.def_id),
                 "implementation of a `#[rustc_always_gca]` must have a `gca!` RHS",
             )
-            .with_span_note(
-                tcx.def_span(trait_const_item.def_id),
-                "trait declaration of const is marked as `#[rustc_always_gca]`",
-            )
-            .emit_err()
+        };
+
+        diag.with_span_note(
+            tcx.def_span(trait_const_item.def_id),
+            "trait declaration of const is marked as `#[rustc_always_gca]`",
+        )
+        .emit_err()
     } else {
         tcx.dcx()
             .struct_span_err(
@@ -2372,10 +2382,9 @@ fn compare_const_clause_entailment<'tcx>(
     );
     let hybrid_clauses = hybrid_clauses.into_iter().map(Unnormalized::skip_norm_wip);
 
-    let param_env = ty::ParamEnv::new(tcx, hybrid_clauses);
     let param_env = traits::normalize_param_env_or_error(
         tcx,
-        param_env,
+        hybrid_clauses.collect(),
         ObligationCause::misc(impl_ct_span, impl_ct_def_id),
     );
 
@@ -2530,8 +2539,8 @@ fn compare_type_clause_entailment<'tcx>(
     }
 
     let hybrid_clauses = hybrid_clauses.into_iter().map(Unnormalized::skip_norm_wip);
-    let param_env = ty::ParamEnv::new(tcx, hybrid_clauses);
-    let param_env = traits::normalize_param_env_or_error(tcx, param_env, normalize_cause);
+    let param_env =
+        traits::normalize_param_env_or_error(tcx, hybrid_clauses.collect(), normalize_cause);
     debug!(?param_env);
 
     let infcx = tcx.infer_ctxt().build(TypingMode::non_body_analysis());
@@ -2775,9 +2784,8 @@ fn param_env_with_gat_bounds<'tcx>(
     impl_ty: ty::AssocItem,
     impl_trait_ref: ty::TraitRef<'tcx>,
 ) -> ty::ParamEnv<'tcx> {
-    let param_env = tcx.param_env(impl_ty.def_id);
+    let mut param_env = tcx.param_env(impl_ty.def_id).into_builder(tcx);
     let container_id = impl_ty.container_id(tcx);
-    let mut clauses = param_env.caller_bounds().all_clauses(tcx).iter().collect::<Vec<_>>();
 
     // for RPITITs, we should install predicates that allow us to project all
     // of the RPITITs associated with the same body. This is because checking
@@ -2865,7 +2873,7 @@ fn param_env_with_gat_bounds<'tcx>(
         let bound_vars = tcx.mk_bound_variable_kinds(&bound_vars);
 
         match normalize_impl_ty.kind() {
-            &ty::Alias(_, ty::AliasTy { kind: ty::Projection { def_id }, args, .. })
+            ty::Alias(_, ty::AliasTy { kind: ty::Projection { def_id }, args, .. })
                 if def_id == trait_ty.def_id && args == rebased_args =>
             {
                 // Don't include this predicate if the projected type is
@@ -2874,7 +2882,7 @@ fn param_env_with_gat_bounds<'tcx>(
                 //
                 // impl<T> X for T where T: X { type Y = <T as X>::Y; }
             }
-            _ => clauses.push(
+            _ => param_env.add_clause(
                 ty::Binder::bind_with_vars(
                     ty::ProjectionClause {
                         projection_term: ty::AliasTerm::new(
@@ -2891,7 +2899,7 @@ fn param_env_with_gat_bounds<'tcx>(
         };
     }
 
-    ty::ParamEnv::new(tcx, clauses)
+    param_env.build()
 }
 
 /// Manually check here that `async fn foo()` wasn't matched against `fn foo()`,
@@ -2909,7 +2917,7 @@ fn try_report_async_mismatch<'tcx>(
     }
 
     let ty::Alias(_, ty::AliasTy { kind: ty::Projection { def_id: async_future_def_id }, .. }) =
-        *tcx.fn_sig(trait_m.def_id).skip_binder().skip_binder().output().kind()
+        tcx.fn_sig(trait_m.def_id).skip_binder().skip_binder().output().kind()
     else {
         bug!("expected `async fn` to return an RPITIT");
     };

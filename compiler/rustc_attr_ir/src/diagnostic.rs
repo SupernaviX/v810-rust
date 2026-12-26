@@ -2,8 +2,10 @@
 use std::fmt;
 use std::fmt::Debug;
 
-use rustc_macros::{Decodable, Encodable, PrintAttribute, StableHash};
-use rustc_span::{DesugaringKind, Span, Symbol, kw};
+use rustc_macros::{
+    Decodable, Decodable_NoContext, Encodable, Encodable_NoContext, PrintAttribute, StableHash,
+};
+use rustc_span::{DesugaringKind, ErrorGuaranteed, Span, Symbol, kw};
 use thin_vec::ThinVec;
 use tracing::debug;
 
@@ -25,8 +27,9 @@ impl Directive {
     /// Visit all the generic arguments used in the attribute, to see whether they are actually a
     /// generic of the item. If not then `visit` must issue a diagnostic.
     ///
-    /// We can't check this while parsing the attribute because `rustc_attr_parsing` doesn't have
-    /// access to the item an attribute is on. Instead we later call this function in `check_attr`.
+    /// For `#[diagnostic::on_move]`, `#[diagnostic::on_type_error]`, and `#[diagnostic::on_const]`
+    /// generic parameters are validated during attribute parsing using the item's AST generics. For
+    /// the other attributes we later call this function in `check_attr`.
     pub fn visit_params(&self, visit: &mut impl FnMut(Symbol, Span)) {
         for (filter, subcommand) in &self.filters {
             filter.visit_params(visit);
@@ -479,5 +482,31 @@ impl FilterOptions {
             Name::Cause => self.cause == Some(value),
             Name::GenericArg(arg) => self.generic_args.contains(&(arg, value)),
         }
+    }
+}
+
+/// An `AttrErrorGuaranteed` is the same thing as a normal `ErrorGuaranteed`, except attribute parsers sometimes don't emit diagnostics.
+/// This will contain a `None` if and only if `ShouldEmit::Nothing { no_bug: true }` is used.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(StableHash, Encodable_NoContext, Decodable_NoContext, PrintAttribute)]
+pub struct AttrErrorGuaranteed(Option<ErrorGuaranteed>);
+
+impl AttrErrorGuaranteed {
+    /// Constructs a `AttrErrorGuaranteed` with a `None` inside, this should only be called in `ShouldEmit::emit_err`.
+    #[deprecated = "Should only be called in `ShouldEmit::emit_err`"]
+    pub fn unchecked_attr_error_guaranteed() -> Self {
+        Self(None)
+    }
+
+    /// Retrieve the inner `ErrorGuaranteed`
+    /// This will panic if and only if `ShouldEmit::Nothing { no_bug: true }` is used.
+    pub fn unwrap(self) -> ErrorGuaranteed {
+        self.0.unwrap()
+    }
+}
+
+impl From<ErrorGuaranteed> for AttrErrorGuaranteed {
+    fn from(value: ErrorGuaranteed) -> Self {
+        Self(Some(value))
     }
 }

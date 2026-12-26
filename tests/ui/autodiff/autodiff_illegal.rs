@@ -1,9 +1,4 @@
-//@ needs-enzyme
-
 #![feature(autodiff)]
-//@ pretty-mode:expanded
-//@ pretty-compare-only
-//@ pp-exact:autodiff_illegal.pp
 
 // Test that invalid ad macros give nice errors and don't ICE.
 
@@ -65,22 +60,22 @@ fn dummy() {
 
 // Malformed, where args?
 #[autodiff_forward]
+//~^ ERROR autodiff requires at least a name and mode
 pub fn f7(x: f64) {
-    //~^ ERROR autodiff requires at least a name and mode
     unimplemented!()
 }
 
 // Malformed, where args?
 #[autodiff_forward()]
+//~^ ERROR autodiff requires at least a name and mode
 pub fn f8(x: f64) {
-    //~^ ERROR autodiff requires at least a name and mode
     unimplemented!()
 }
 
 // Invalid attribute syntax
 #[autodiff_forward = ""]
+//~^ ERROR autodiff requires at least a name and mode
 pub fn f9(x: f64) {
-    //~^ ERROR autodiff requires at least a name and mode
     unimplemented!()
 }
 

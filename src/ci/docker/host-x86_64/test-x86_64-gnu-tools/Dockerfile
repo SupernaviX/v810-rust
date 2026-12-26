@@ -10,7 +10,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
   ca-certificates \
   python3 \
   git \
-  cmake \
   libssl-dev \
   sudo \
   xz-utils \
@@ -64,6 +63,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
   libmpc3 \
   libmpc-dev \
   && rm -rf /var/lib/apt/lists/*
+RUN curl -OL https://github.com/Kitware/CMake/releases/download/v3.31.12/cmake-3.31.12-linux-x86_64.tar.gz && \
+  tar -xvf cmake-3.31.12-linux-x86_64.tar.gz && \
+  mv cmake-3.31.12-linux-x86_64/bin/* /usr/local/bin && \
+  mv cmake-3.31.12-linux-x86_64/share/* /usr/local/share
 
 COPY scripts/sccache.sh /scripts/
 RUN sh /scripts/sccache.sh

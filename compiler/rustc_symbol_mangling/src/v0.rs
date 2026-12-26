@@ -1,5 +1,4 @@
 use std::fmt::Write;
-use std::hash::Hasher;
 use std::iter;
 use std::ops::Range;
 
@@ -8,7 +7,6 @@ use rustc_data_structures::base_n::ToBaseN;
 use rustc_data_structures::either::Either;
 use rustc_data_structures::fx::FxHashMap;
 use rustc_data_structures::intern::Interned;
-use rustc_data_structures::stable_hash::StableHasher;
 use rustc_hashes::Hash64;
 use rustc_hir as hir;
 use rustc_hir::def::CtorKind;
@@ -172,15 +170,19 @@ pub fn mangle_internal_symbol<'tcx>(tcx: TyCtxt<'tcx>, item_name: &str) -> Strin
         |p| {
             p.push("C");
             p.push_disambiguator_fixed_len({
-                let mut hasher = StableHasher::new();
-                // Incorporate the rustc version to ensure #[rustc_std_internal_symbol] functions
-                // get a different symbol name depending on the rustc version.
-                //
-                // RUSTC_FORCE_RUSTC_VERSION is ignored here as otherwise different we would get an
-                // abi incompatibility with the standard library.
-                hasher.write(tcx.sess.cfg_version.as_bytes());
+                let core = tcx
+                    .lang_items()
+                    .sized_trait()
+                    // The Sized trait is guaranteed to exist at this point. If you try to define
+                    // any function or static without defining the Sized trait you will get an error
+                    // during type checking.
+                    .expect("#[rustc_std_internal_symbol] requires the Sized trait to be defined")
+                    .krate;
 
-                hasher.finish()
+                // Use the same disambiguator as 'core' to ensure #[rustc_std_internal_symbol]
+                // functions get a different symbol name depending on the rustc version and
+                // -Cmetadata flags.
+                tcx.stable_crate_id(core).as_hash()
             });
             p.push_ident("__rustc");
             Ok(())
@@ -419,7 +421,7 @@ impl<'tcx> Printer<'tcx> for V0SymbolMangler<'tcx> {
                     .as_slice()
         {
             (
-                ty::TypingEnv::post_analysis(self.tcx, impl_def_id),
+                ty::TypingEnv::post_analysis_no_rigid_aliases(self.tcx, impl_def_id),
                 self_ty.instantiate_identity().skip_norm_wip(),
                 impl_trait_ref
                     .map(|impl_trait_ref| impl_trait_ref.instantiate_identity().skip_norm_wip()),
@@ -560,7 +562,7 @@ impl<'tcx> Printer<'tcx> for V0SymbolMangler<'tcx> {
         }
         let start = self.out.len();
 
-        match *ty.kind() {
+        match ty.kind() {
             // Basic types, handled above.
             ty::Bool | ty::Char | ty::Str | ty::Int(_) | ty::Uint(_) | ty::Float(_) | ty::Never => {
                 unreachable!()
@@ -812,14 +814,11 @@ impl<'tcx> Printer<'tcx> for V0SymbolMangler<'tcx> {
             ty::Uint(_) | ty::Int(_) | ty::Bool | ty::Char => {
                 ct_ty.print(self)?;
 
-                let mut bits = cv
-                    .try_to_bits(self.tcx, ty::TypingEnv::fully_monomorphized())
-                    .expect("expected const to be monomorphic");
+                let mut bits = cv.try_to_bits(self.tcx).expect("expected const to be monomorphic");
 
                 // Negative integer values are mangled using `n` as a "sign prefix".
                 if let ty::Int(ity) = ct_ty.kind() {
-                    let val =
-                        Integer::from_int_ty(&self.tcx, *ity).size().sign_extend(bits) as i128;
+                    let val = Integer::from_int_ty(&self.tcx, ity).size().sign_extend(bits) as i128;
                     if val < 0 {
                         self.push("n");
                     }
@@ -877,7 +876,7 @@ impl<'tcx> Printer<'tcx> for V0SymbolMangler<'tcx> {
                     Ok(())
                 };
 
-                match *ct_ty.kind() {
+                match ct_ty.kind() {
                     ty::Array(..) | ty::Slice(_) => {
                         self.push("A");
                         print_field_list(self)?;
@@ -905,7 +904,7 @@ impl<'tcx> Printer<'tcx> for V0SymbolMangler<'tcx> {
                 let variant_def = &def.variant(variant_idx);
 
                 self.push("V");
-                self.print_def_path(variant_def.def_id, *args)?;
+                self.print_def_path(variant_def.def_id, args)?;
 
                 match variant_def.ctor_kind() {
                     Some(CtorKind::Const) => {

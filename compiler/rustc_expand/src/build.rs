@@ -2,10 +2,9 @@ use std::iter;
 
 use rustc_ast::token::Delimiter;
 use rustc_ast::tokenstream::TokenStream;
-use rustc_ast::util::literal;
 use rustc_ast::{
     self as ast, AnonConst, AttrItem, AttrVec, BlockCheckMode, Expr, LocalKind, MatchKind, PatKind,
-    Path, UnOp, attr, token, tokenstream,
+    Path, UnOp, attr, literal, token, tokenstream,
 };
 use rustc_span::{DUMMY_SP, Ident, Span, Spanned, Symbol, kw, sym};
 use thin_vec::{ThinVec, thin_vec};
@@ -634,6 +633,21 @@ impl<'a> ExtCtxt<'a> {
         }
     }
 
+    pub fn param_self_ref(&self, span: Span) -> ast::Param {
+        let infer_ty = self.ty(span, ast::TyKind::ImplicitSelf);
+        let ty = self.ty_ref(span, infer_ty, None, ast::Mutability::Not);
+        let pat = Box::new(self.pat_name(span, kw::SelfLower));
+        ast::Param {
+            attrs: AttrVec::default(),
+            id: ast::DUMMY_NODE_ID,
+            pat,
+            span,
+            ty,
+            is_placeholder: false,
+            has_const_keyword: false,
+        }
+    }
+
     // `self` is unused but keep it as method for the convenience use.
     pub fn fn_decl(&self, inputs: ThinVec<ast::Param>, output: ast::FnRetTy) -> Box<ast::FnDecl> {
         Box::new(ast::FnDecl { inputs, output })
@@ -804,6 +818,16 @@ impl<'a> ExtCtxt<'a> {
         let id = self.sess.psess.attr_id_generator.mk_attr_id();
         ast::Attribute {
             kind: ast::AttrKind::Generated(generated),
+            id,
+            span,
+            style: ast::AttrStyle::Outer,
+        }
+    }
+
+    pub fn synthetic_attr(&self, span: Span, synthetic: ast::SyntheticAttr) -> ast::Attribute {
+        let id = self.sess.psess.attr_id_generator.mk_attr_id();
+        ast::Attribute {
+            kind: ast::AttrKind::Synthetic(Box::new(synthetic)),
             id,
             span,
             style: ast::AttrStyle::Outer,

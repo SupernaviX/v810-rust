@@ -1,3 +1,5 @@
+#[cfg(feature = "master")]
+mod amx;
 pub mod llvm;
 mod simd;
 
@@ -5,7 +7,7 @@ mod simd;
 use std::iter;
 
 use gccjit::{CType, ComparisonOp, Function, FunctionType, RValue, ToRValue, Type, UnaryOp};
-use rustc_abi::{Align, BackendRepr, HasDataLayout};
+use rustc_abi::{BackendRepr, HasDataLayout};
 use rustc_codegen_ssa::base::wants_msvc_seh;
 use rustc_codegen_ssa::common::IntPredicate;
 use rustc_codegen_ssa::diagnostics::InvalidMonomorphization;
@@ -16,14 +18,14 @@ use rustc_codegen_ssa::mir::place::{PlaceRef, PlaceValue};
 use rustc_codegen_ssa::traits::MiscCodegenMethods;
 use rustc_codegen_ssa::traits::{
     ArgAbiBuilderMethods, BaseTypeCodegenMethods, BuilderMethods, ConstCodegenMethods,
-    IntrinsicCallBuilderMethods, LayoutTypeCodegenMethods, ReturnSlot,
+    IntrinsicCallBuilderMethods, ReturnSlot,
 };
 use rustc_codegen_ssa::{MemFlags, RetagInfo};
 use rustc_data_structures::fx::FxHashSet;
 #[cfg(feature = "master")]
 use rustc_middle::ty::layout::FnAbiOf;
-use rustc_middle::ty::layout::LayoutOf;
-use rustc_middle::ty::{self, Instance, Ty};
+use rustc_middle::ty::layout::{HasTypingEnv, LayoutOf};
+use rustc_middle::ty::{self, Instance, Intrinsic, Ty};
 use rustc_session::config::OptLevel;
 use rustc_span::{Span, Symbol, bug, span_bug, sym};
 use rustc_target::callconv::{ArgAbi, PassMode};
@@ -35,38 +37,20 @@ use crate::context::CodegenCx;
 use crate::intrinsic::simd::generic_simd_intrinsic;
 use crate::type_of::LayoutGccExt;
 
-fn float_intrinsic<'gcc, 'tcx>(
+// GCC doesn't have the intrinsic we want so we use the compiler-builtins one
+fn binop_libcall<'gcc, 'tcx>(
     cx: &CodegenCx<'gcc, 'tcx>,
     typ: Type<'gcc>,
     name: &str,
-) -> Option<Function<'gcc>> {
-    // GCC doesn't have the intrinsic we want so we use the compiler-builtins one
-    Some(cx.context.new_function(
+) -> Function<'gcc> {
+    cx.context.new_function(
         None,
         FunctionType::Extern,
         typ,
         &[cx.context.new_parameter(None, typ, "a"), cx.context.new_parameter(None, typ, "b")],
         name,
         false,
-    ))
-}
-
-fn get_simple_intrinsic<'gcc, 'tcx>(
-    cx: &CodegenCx<'gcc, 'tcx>,
-    name: Symbol,
-) -> Option<Function<'gcc>> {
-    let gcc_name = match name {
-        sym::minimumf32 => return float_intrinsic(cx, cx.type_f32(), "fminimumf"),
-        sym::minimumf64 => return float_intrinsic(cx, cx.type_f64(), "fminimum"),
-        sym::minimumf128 => return float_intrinsic(cx, cx.type_f128(), "fminimumf128"),
-        sym::maximumf32 => return float_intrinsic(cx, cx.type_f32(), "fmaximumf"),
-        sym::maximumf64 => return float_intrinsic(cx, cx.type_f64(), "fmaximum"),
-        sym::maximumf128 => return float_intrinsic(cx, cx.type_f128(), "fmaximumf128"),
-        sym::copysignf32 => "copysignf",
-        sym::copysignf64 => "copysign",
-        _ => return None,
-    };
-    Some(cx.context.get_builtin_function(gcc_name))
+    )
 }
 
 fn get_simple_function_f128<'gcc, 'tcx>(
@@ -76,6 +60,7 @@ fn get_simple_function_f128<'gcc, 'tcx>(
 ) -> Function<'gcc> {
     let f128_type = cx.type_f128();
     let (func_name, args): (&str, &[gccjit::Type<'_>]) = match name {
+        sym::copysign => ("copysignf128", &[f128_type, f128_type]),
         sym::ceil => ("ceilf128", &[f128_type]),
         sym::cos => ("cosf128", &[f128_type]),
         sym::fabs => ("fabsf128", &[f128_type]),
@@ -92,6 +77,8 @@ fn get_simple_function_f128<'gcc, 'tcx>(
         sym::sqrt => ("sqrtf128", &[f128_type]),
         sym::powf => ("powf128", &[f128_type, f128_type]),
         sym::fma => ("fmaf128", &[f128_type, f128_type, f128_type]),
+        sym::minimum => ("fminimumf128", &[f128_type, f128_type]),
+        sym::maximum => ("fmaximumf128", &[f128_type, f128_type]),
         _ => span_bug!(span, "used get_simple_function_f128 for unsupported f128 intrinsic"),
     };
     let args: Vec<_> = args
@@ -110,11 +97,9 @@ fn f16_builtin<'gcc, 'tcx>(
     let f32_type = cx.type_f32();
     let builtin_name = match name {
         sym::ceil => "__builtin_ceilf",
-        sym::copysignf16 => "__builtin_copysignf",
         sym::cos => "cosf",
         sym::exp => "expf",
         sym::exp2 => "exp2f",
-        sym::fabs => "fabsf",
         sym::floor => "__builtin_floorf",
         sym::log => "logf",
         sym::log2 => "log2f",
@@ -148,64 +133,16 @@ impl<'a, 'gcc, 'tcx> IntrinsicCallBuilderMethods<'tcx> for Builder<'a, 'gcc, 'tc
 
         let result = PlaceRef { val: result_place.unwrap(), layout: result_layout };
 
-        let name = tcx.item_name(instance.def_id());
+        let intrinsic = tcx.intrinsic(instance.def_id()).unwrap();
+        let Intrinsic::Rustc(name) = intrinsic.name else {
+            // Backend intrinsics use their fallback bodies for now.
+            let fallback = Instance::new_raw(instance.def_id(), instance.args);
+            return IntrinsicResult::Fallback(fallback);
+        };
         let name_str = name.as_str();
         let fn_args = instance.args;
 
-        let simple = get_simple_intrinsic(self, name);
-
         let value = match name {
-            _ if let Some(func) = simple => self.cx.context.new_call(
-                self.location,
-                func,
-                &args.iter().map(|arg| arg.immediate()).collect::<Vec<_>>(),
-            ),
-            // FIXME(antoyo): We can probably remove these and use the fallback intrinsic implementation.
-            sym::minimumf32 | sym::minimumf64 | sym::maximumf32 | sym::maximumf64 => {
-                let (ty, func_name) = match name {
-                    sym::minimumf32 => (self.cx.float_type, "fminimumf"),
-                    sym::maximumf32 => (self.cx.float_type, "fmaximumf"),
-                    sym::minimumf64 => (self.cx.double_type, "fminimum"),
-                    sym::maximumf64 => (self.cx.double_type, "fmaximum"),
-                    _ => unreachable!(),
-                };
-                let func = self.cx.context.new_function(
-                    None,
-                    FunctionType::Extern,
-                    ty,
-                    &[
-                        self.cx.context.new_parameter(None, ty, "a"),
-                        self.cx.context.new_parameter(None, ty, "b"),
-                    ],
-                    func_name,
-                    false,
-                );
-                self.cx.context.new_call(
-                    self.location,
-                    func,
-                    &args.iter().map(|arg| arg.immediate()).collect::<Vec<_>>(),
-                )
-            }
-            sym::copysignf16 => f16_builtin(self, name, args),
-            sym::copysignf128 if self.cx.supports_f128_type => {
-                let f128_type = self.cx.type_f128();
-                let func = self.cx.context.new_function(
-                    None,
-                    FunctionType::Extern,
-                    f128_type,
-                    &[
-                        self.cx.context.new_parameter(None, f128_type, "a"),
-                        self.cx.context.new_parameter(None, f128_type, "b"),
-                    ],
-                    "copysignf128",
-                    false,
-                );
-                self.cx.context.new_call(
-                    self.location,
-                    func,
-                    &args.iter().map(|arg| arg.immediate()).collect::<Vec<_>>(),
-                )
-            }
             sym::is_val_statically_known => {
                 let a = args[0].immediate();
                 let builtin = self.context.get_builtin_function("__builtin_constant_p");
@@ -225,17 +162,11 @@ impl<'a, 'gcc, 'tcx> IntrinsicCallBuilderMethods<'tcx> for Builder<'a, 'gcc, 'tc
             sym::breakpoint | sym::resumable_breakpoint => {
                 unimplemented!();
             }
-            sym::va_arg => {
-                let va_list = args[0].immediate();
-                let gcc_type = self.immediate_backend_type(result.layout);
-                self.va_arg(va_list, gcc_type)
-            }
 
-            sym::volatile_load | sym::unaligned_volatile_load => {
+            sym::volatile_load => {
                 let ptr = args[0].immediate();
                 let abi_align = result_layout.align;
-                let ptr_align = if name == sym::volatile_load { abi_align } else { Align::ONE };
-                let load = self.volatile_load(result.layout.gcc_type(self), ptr, ptr_align);
+                let load = self.volatile_load(result.layout.gcc_type(self), ptr, abi_align);
                 if let BackendRepr::Scalar(scalar) = result.layout.backend_repr {
                     self.to_immediate_scalar(load, scalar)
                 } else {
@@ -317,7 +248,10 @@ impl<'a, 'gcc, 'tcx> IntrinsicCallBuilderMethods<'tcx> for Builder<'a, 'gcc, 'tc
                     }
                 }
             }
-            sym::fabs
+            sym::copysign
+            | sym::fabs
+            | sym::minimum
+            | sym::maximum
             | sym::sqrt
             | sym::powf
             | sym::fma
@@ -336,13 +270,29 @@ impl<'a, 'gcc, 'tcx> IntrinsicCallBuilderMethods<'tcx> for Builder<'a, 'gcc, 'tc
             | sym::cos
             | sym::powi => 'float_op: {
                 let ty = args[0].layout.ty;
-                let ty::Float(float_ty) = *ty.kind() else {
-                    span_bug!(span, "expected float type for fabs intrinsic: {:?}", ty);
+                let ty::Float(float_ty) = ty.kind() else {
+                    span_bug!(span, "expected float type for {:?} intrinsic: {:?}", name, ty);
                 };
                 use ty::FloatTy::*;
                 let func = match (name, float_ty) {
+                    (sym::copysign, F32) => self.context.get_builtin_function("copysignf"),
+                    (sym::copysign, F64) => self.context.get_builtin_function("copysign"),
+
                     (sym::fabs, F32) => self.context.get_builtin_function("fabsf"),
                     (sym::fabs, F64) => self.context.get_builtin_function("fabs"),
+
+                    // FIXME(antoyo): We can probably remove these and use the fallback intrinsic implementation.
+                    (sym::minimum, F32) => binop_libcall(self, self.type_f32(), "fminimumf"),
+                    (sym::minimum, F64) => binop_libcall(self, self.type_f64(), "fminimum"),
+                    (sym::maximum, F32) => binop_libcall(self, self.type_f32(), "fmaximumf"),
+                    (sym::maximum, F64) => binop_libcall(self, self.type_f64(), "fmaximum"),
+
+                    // Use the core fallbacks for f16. For fabs and copysign, operating
+                    // directly on the bits preserves signaling NaNs and their payloads.
+                    (sym::fabs | sym::copysign | sym::minimum | sym::maximum, F16) => {
+                        let fallback = Instance::new_raw(instance.def_id(), instance.args);
+                        return IntrinsicResult::Fallback(fallback);
+                    }
 
                     (sym::sqrt, F32) => self.context.get_builtin_function("sqrtf"),
                     (sym::sqrt, F64) => self.context.get_builtin_function("sqrt"),
@@ -485,7 +435,10 @@ impl<'a, 'gcc, 'tcx> IntrinsicCallBuilderMethods<'tcx> for Builder<'a, 'gcc, 'tc
             sym::compare_bytes => {
                 let a = args[0].immediate();
                 let b = args[1].immediate();
-                let n = args[2].immediate();
+                // MIR values can carry an integer type different from C size_t
+                // (for example, a signed integer loaded from an aggregate).
+                // Match memcmp's parameter type, as in raw_eq above.
+                let n = self.context.new_cast(None, args[2].immediate(), self.sizet_type);
 
                 let void_ptr_type = self.context.new_type::<*const ()>();
                 let a_ptr = self.bitcast(a, void_ptr_type);
@@ -508,18 +461,6 @@ impl<'a, 'gcc, 'tcx> IntrinsicCallBuilderMethods<'tcx> for Builder<'a, 'gcc, 'tc
 
                 // We have copied the value to `result` already.
                 return IntrinsicResult::WroteIntoPlace;
-            }
-
-            sym::ptr_mask => {
-                let usize_type = self.context.new_type::<usize>();
-                let void_ptr_type = self.context.new_type::<*const ()>();
-
-                let ptr = args[0].immediate();
-                let mask = args[1].immediate();
-
-                let addr = self.bitcast(ptr, usize_type);
-                let masked = self.and(addr, mask);
-                self.bitcast(masked, void_ptr_type)
             }
 
             _ if name_str.starts_with("simd_") => {
@@ -556,12 +497,30 @@ impl<'a, 'gcc, 'tcx> IntrinsicCallBuilderMethods<'tcx> for Builder<'a, 'gcc, 'tc
         &mut self,
         instance: ty::Instance<'tcx>,
         args: &[OperandRef<'tcx, Self::Value>],
+        memory_return_place: Option<PlaceValue<Self::Value>>,
         is_cleanup: bool,
     ) -> Self::Value {
+        let fn_sig = match instance.ty(self.tcx, self.typing_env()).kind() {
+            ty::FnDef(def_id, args) => self.tcx.instantiate_bound_regions_with_erased(
+                self.tcx
+                    .fn_sig(def_id)
+                    .instantiate(self.tcx, args.no_bound_vars().unwrap())
+                    .skip_norm_wip(),
+            ),
+            _ => unreachable!(),
+        };
+        let ret_layout = self.layout_of(fn_sig.output());
+
         let func = if let Some(&func) = self.intrinsic_instances.borrow().get(&instance) {
             func
         } else {
-            let sym = self.tcx.symbol_name(instance).name;
+            let sym = self.symbol_name(instance);
+            // Tile intrinsics lower to inline asm rather than a function, so they are never
+            // cached in `intrinsic_instances`.
+            #[cfg(feature = "master")]
+            if let Some(result) = amx::codegen_tile_intrinsic(self, sym, args, ret_layout) {
+                return result;
+            }
 
             let func = if let Some(func) = self.intrinsics.borrow().get(sym) {
                 *func
@@ -602,7 +561,37 @@ impl<'a, 'gcc, 'tcx> IntrinsicCallBuilderMethods<'tcx> for Builder<'a, 'gcc, 'tc
             self.apply_attrs_to_cleanup_callsite(llret);
         }
 
-        llret
+        if !ret_layout.is_zst() && ret_layout.is_aggregate() {
+            let fields =
+                rustc_codegen_ssa::mir::intrinsic_return_struct_fields(self.cx, ret_layout)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (_, offset))| (offset, self.extract_value(llret, i as u64)))
+                    .collect();
+            let is_memory = matches!(ret_layout.backend_repr, BackendRepr::Memory { .. });
+            match rustc_codegen_ssa::mir::store_intrinsic_return_struct(
+                self,
+                ret_layout,
+                memory_return_place,
+                fields,
+            ) {
+                IntrinsicResult::Operand(val) => {
+                    assert!(!is_memory);
+                    assert!(memory_return_place.is_none());
+                    OperandRef { val, layout: ret_layout, move_annotation: None }
+                        .immediate_or_packed_pair(self)
+                }
+                IntrinsicResult::WroteIntoPlace => {
+                    assert!(is_memory);
+                    assert!(memory_return_place.is_some());
+                    // Return value won't be used.
+                    self.const_u8(0)
+                }
+                res => bug!("Unexpected LLVM intrinsic result {res:?}"),
+            }
+        } else {
+            llret
+        }
     }
 
     fn abort_immediate(&mut self) {
@@ -639,12 +628,14 @@ impl<'a, 'gcc, 'tcx> IntrinsicCallBuilderMethods<'tcx> for Builder<'a, 'gcc, 'tc
 
     fn type_checked_load(
         &mut self,
-        _vtable: Self::Value,
-        _vtable_byte_offset: u64,
+        vtable: Self::Value,
+        vtable_byte_offset: u64,
         _typeid: &[u8],
     ) -> Self::Value {
-        // Unsupported.
-        self.context.new_rvalue_from_int(self.int_type, 0)
+        // libgccjit cannot express the vtable type info GCC's devirtualization needs, so the
+        // typeid is unused and this is a plain vtable load.
+        let entry = self.inbounds_ptradd(vtable, self.const_usize(vtable_byte_offset));
+        self.load(self.type_ptr(), entry, self.data_layout().pointer_align())
     }
 
     fn va_start(&mut self, va_list: RValue<'gcc>) {
@@ -807,7 +798,7 @@ fn int_type_width_signed<'gcc, 'tcx>(
     ty: Ty<'tcx>,
     cx: &CodegenCx<'gcc, 'tcx>,
 ) -> Option<(u64, bool)> {
-    match *ty.kind() {
+    match ty.kind() {
         ty::Int(t) => Some((
             match t {
                 rustc_middle::ty::IntTy::Isize => u64::from(cx.tcx.sess.target.pointer_width),
@@ -1383,9 +1374,9 @@ fn codegen_gnu_try<'gcc, 'tcx>(
         bx.switch_to_block(catch);
         bx.set_personality_fn(bx.eh_personality());
 
-        let eh_pointer_builtin = bx.cx.context.get_target_builtin_function("__builtin_eh_pointer");
-        let zero = bx.cx.context.new_rvalue_zero(bx.int_type);
-        let ptr = bx.cx.context.new_call(None, eh_pointer_builtin, &[zero]);
+        let exception = bx.new_temp(func, None, bx.type_i8p());
+        bx.cx.catch_pads.borrow_mut().insert(catch, exception);
+        let ptr = exception.to_rvalue();
         let catch_ty = bx.type_func(&[bx.type_i8p(), bx.type_i8p()], bx.type_void());
         bx.call(catch_ty, None, None, catch_func, ReturnSlot::Direct, &[data, ptr], None, None);
         bx.ret(bx.const_bool(true));

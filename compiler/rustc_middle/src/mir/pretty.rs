@@ -573,8 +573,9 @@ fn write_coroutine_layout<'tcx>(
     w: &mut dyn io::Write,
     options: PrettyPrintMirOptions,
 ) -> io::Result<()> {
-    let CoroutineLayout { field_tys, variant_fields, variant_source_info, storage_conflicts } =
-        layout;
+    let CoroutineLayout {
+        field_tys, variant_fields, variant_source_info, storage_conflicts, ..
+    } = layout;
 
     writeln!(w, "{INDENT}coroutine layout {{")?;
 
@@ -637,35 +638,8 @@ fn write_mir_intro<'tcx>(
     // Add an empty line before the first block is printed.
     writeln!(w)?;
 
-    if let Some(early_info) = &body.coverage_early_info {
-        write_coverage_early_info(early_info, w)?;
-    }
     if let Some(mir_info) = &body.coverage_mir_info {
         write_coverage_mir_info(mir_info, w)?;
-    }
-
-    Ok(())
-}
-
-fn write_coverage_early_info(
-    early_info: &coverage::CoverageEarlyInfo,
-    w: &mut dyn io::Write,
-) -> io::Result<()> {
-    let coverage::CoverageEarlyInfo { num_block_markers: _, branch_spans } = early_info;
-
-    // Only add an extra trailing newline if we printed at least one thing.
-    let mut did_print = false;
-
-    for coverage::BranchSpan { span, true_marker, false_marker } in branch_spans {
-        writeln!(
-            w,
-            "{INDENT}coverage branch {{ true: {true_marker:?}, false: {false_marker:?} }} => {span:?}",
-        )?;
-        did_print = true;
-    }
-
-    if did_print {
-        writeln!(w)?;
     }
 
     Ok(())
@@ -836,32 +810,30 @@ impl<'a, 'tcx> MirWriter<'a, 'tcx> {
 
         // Terminator at the bottom.
         (self.extra_data)(PassWhere::BeforeLocation(current_location), w)?;
-        if data.terminator.is_some() {
-            let indented_terminator = format!("{0}{0}{1:?};", INDENT, data.terminator().kind);
-            if self.options.include_extra_comments {
-                writeln!(
-                    w,
-                    "{:A$} // {}{}",
-                    indented_terminator,
-                    if self.tcx.sess.verbose_internals() {
-                        format!("{current_location:?}: ")
-                    } else {
-                        String::new()
-                    },
-                    comment(self.tcx, data.terminator().source_info),
-                    A = ALIGN,
-                )?;
-            } else {
-                writeln!(w, "{indented_terminator}")?;
-            }
-
-            write_extra(
-                self.tcx,
+        let indented_terminator = format!("{0}{0}{1:?};", INDENT, data.terminator.kind);
+        if self.options.include_extra_comments {
+            writeln!(
                 w,
-                &|visitor| visitor.visit_terminator(data.terminator(), current_location),
-                self.options,
+                "{:A$} // {}{}",
+                indented_terminator,
+                if self.tcx.sess.verbose_internals() {
+                    format!("{current_location:?}: ")
+                } else {
+                    String::new()
+                },
+                comment(self.tcx, data.terminator.source_info),
+                A = ALIGN,
             )?;
+        } else {
+            writeln!(w, "{indented_terminator}")?;
         }
+
+        write_extra(
+            self.tcx,
+            w,
+            &|visitor| visitor.visit_terminator(&data.terminator, current_location),
+            self.options,
+        )?;
 
         (self.extra_data)(PassWhere::AfterLocation(current_location), w)?;
         (self.extra_data)(PassWhere::AfterTerminator(block), w)?;
@@ -878,6 +850,7 @@ impl Debug for StatementKind<'_> {
             FakeRead((ref cause, ref place)) => {
                 write!(fmt, "FakeRead({cause:?}, {place:?})")
             }
+            StorageAlloc(ref local) => write!(fmt, "StorageAlloc({local:?})"),
             StorageLive(ref place) => write!(fmt, "StorageLive({place:?})"),
             StorageDead(ref place) => write!(fmt, "StorageDead({place:?})"),
             SetDiscriminant { ref place, variant_index } => {
@@ -910,12 +883,18 @@ impl Debug for Statement<'_> {
 impl Debug for StmtDebugInfo<'_> {
     fn fmt(&self, fmt: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            StmtDebugInfo::AssignRef(local, place) => {
-                write!(fmt, "{local:?} = &{place:?}")
+            StmtDebugInfo::DeadAssign((dest, rval)) => {
+                write!(fmt, "{dest:?} = {rval:?}")
             }
-            StmtDebugInfo::InvalidAssign(local) => {
-                write!(fmt, "{local:?} = &?")
-            }
+        }
+    }
+}
+
+impl Debug for DeadRvalue<'_> {
+    fn fmt(&self, fmt: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            DeadRvalue::Ref(place) => write!(fmt, "&{place:?}"),
+            DeadRvalue::Unknown => write!(fmt, "?"),
         }
     }
 }
@@ -1377,6 +1356,13 @@ fn pre_fmt_projection(projection: &[PlaceElem<'_>], fmt: &mut Formatter<'_>) -> 
             ProjectionElem::PhantomDeref => {
                 write!(fmt, "reborrow!(")?;
             }
+            ProjectionElem::Wrap(kind) => match kind {
+                PlaceWrapperTy::MaybeDangling => write!(fmt, "maybe_dangling!(")?,
+            },
+
+            ProjectionElem::View(_) => {
+                write!(fmt, "view!(")?;
+            }
         }
     }
 
@@ -1425,6 +1411,14 @@ fn post_fmt_projection(projection: &[PlaceElem<'_>], fmt: &mut Formatter<'_>) ->
             ProjectionElem::UnwrapUnsafeBinder(ty) => {
                 write!(fmt, "; {ty})")?;
             }
+            ProjectionElem::Wrap(_) => {
+                write!(fmt, ")")?;
+            }
+            ProjectionElem::View(fields) => {
+                with_no_trimmed_paths! {
+                    write!(fmt, ".{{ {fields:?} }}")
+                }?;
+            }
         }
     }
 
@@ -1464,7 +1458,7 @@ impl<'tcx> ExtraComments<'tcx> {
 }
 
 fn use_verbose(ty: Ty<'_>, fn_def: bool) -> bool {
-    match *ty.kind() {
+    match ty.kind() {
         ty::Int(_) | ty::Uint(_) | ty::Bool | ty::Char | ty::Float(_) => false,
         // Unit type
         ty::Tuple(g_args) if g_args.is_empty() => false,
@@ -1956,14 +1950,14 @@ fn pretty_print_const_value_tcx<'tcx>(
         }
         (_, ty::Ref(_, inner_ty, _))
             if let ty::Slice(t) = inner_ty.kind()
-                && *t == u8_type =>
+                && t == u8_type =>
         {
             if let Some(data) = ct.try_get_slice_bytes_for_diagnostics(tcx) {
                 pretty_print_byte_str(fmt, data)?;
                 return Ok(());
             }
         }
-        (ConstValue::Indirect { alloc_id, offset }, ty::Array(t, n)) if *t == u8_type => {
+        (ConstValue::Indirect { alloc_id, offset }, ty::Array(t, n)) if t == u8_type => {
             let n = n.try_to_target_usize(tcx).unwrap();
             let alloc = tcx.global_alloc(alloc_id).unwrap_memory();
             // cast is ok because we already checked for pointer size (32 or 64 bit) above
@@ -1984,7 +1978,7 @@ fn pretty_print_const_value_tcx<'tcx>(
         (_, ty::Array(..) | ty::Tuple(..) | ty::Adt(..)) if !ty.has_non_region_param() => {
             if let Some(contents) = tcx.try_destructure_mir_constant_for_user_output(ct, ty) {
                 let fields: Vec<(ConstValue, Ty<'_>)> = contents.fields.to_vec();
-                match *ty.kind() {
+                match ty.kind() {
                     ty::Array(..) => {
                         fmt.write_str("[")?;
                         comma_sep(tcx, fmt, fields)?;
@@ -2049,7 +2043,7 @@ fn pretty_print_const_value_tcx<'tcx>(
         (ConstValue::ZeroSized, ty::FnDef(d, s)) => {
             let mut p = FmtPrinter::new(tcx, Namespace::ValueNS);
             p.print_alloc_ids = true;
-            p.pretty_print_value_path(*d, s.no_bound_vars().unwrap())?;
+            p.pretty_print_value_path(d, s.no_bound_vars().unwrap())?;
             fmt.write_str(&p.into_buffer())?;
             return Ok(());
         }

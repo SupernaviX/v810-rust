@@ -41,6 +41,8 @@ env:
   TOOLSTATE_REPO: "https://github.com/rust-lang-nursery/rust-toolstate"
   # This will be empty in PR jobs.
   TOOLSTATE_REPO_ACCESS_TOKEN: ${{ secrets.TOOLSTATE_REPO_ACCESS_TOKEN }}
+  # Inhibit any kind of automatic rustup toolchain install.
+  RUSTUP_AUTO_INSTALL: 0
 jobs:
   # The job matrix for `calculate_matrix` is defined in src/ci/github-actions/jobs.yml.
   # It calculates which jobs should be executed, based on the data of the ${{ github }} context.
@@ -51,6 +53,7 @@ jobs:
     outputs:
       jobs: ${{ steps.jobs.outputs.jobs }}
       run_type: ${{ steps.jobs.outputs.run_type }}
+      fail_fast: ${{ steps.jobs.outputs.fail_fast }}
     steps:
       - name: Checkout the source code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -95,25 +98,14 @@ jobs:
       CACHE_DOMAIN: ci-caches.rust-lang.org
     continue-on-error: ${{ matrix.continue_on_error || false }}
     strategy:
-      # If the user starts multiple jobs in a try build, let them all finish.
-      # Try builds are sometimes used to test several jobs at once, and it is useful to know which
-      # of them would succeed or not.
-      fail-fast: ${{ needs.calculate_matrix.outputs.run_type != 'try' }}
+      # If true, then the whole workflow fails immediately after the first job fails.
+      # This is true by default for PR and auto jobs.
+      # For try jobs, it defaults to false, but it can be overridden.
+      fail-fast: ${{ fromJSON(needs.calculate_matrix.outputs.fail_fast) }}
       matrix:
         # Check the `calculate_matrix` job to see how is the matrix defined.
         include: ${{ fromJSON(needs.calculate_matrix.outputs.jobs) }}
     steps:
-      - name: Install cargo in AWS CodeBuild
-        if: matrix.codebuild
-        run: |
-          # Check if cargo is installed
-          if ! command -v cargo &> /dev/null; then
-            echo "Cargo not found, installing Rust..."
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile=minimal
-            # Make cargo available in PATH
-            echo "$HOME/.cargo/bin" >> $GITHUB_PATH
-          fi
-
       - name: disable git crlf conversion
         run: git config --global core.autocrlf false
 
@@ -198,6 +190,17 @@ jobs:
         with:
           python-version: ${{ matrix.required_python_version }}
 
+      # msys2 link.exe conflicts with msvc's link.exe.
+      # Rather than trying to fight over PATH with msys2 we simply delete it
+      # thus avoiding the conflict.
+      - name: Remove link.exe
+        run: rm $(which link.exe) || true
+
+      - name: Pin MSVC
+        if: ${{ contains(matrix.name, 'msvc') }}
+        shell: pwsh -Command $ErrorActionPreference='stop'; $PSNativeCommandUseErrorActionPreference=$true; & '{0}'
+        run: src\ci\scripts\pin-msvc.ps1
+
       - name: enable ipv6 on Docker
         # Don't run on codebuild because systemctl is not available
         if: ${{ !matrix.codebuild }}
@@ -231,6 +234,17 @@ jobs:
         run: |
           cd src/ci/citool
           CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=../../../build/citool cargo build --locked
+
+      # Explicitly uninstall homebrew rustup to prevent homebrew rustup proxy
+      # interference.
+      - name: uninstall homebrew rustup
+        if: runner.os == 'macOS'
+        run: |
+          for pkg in rustup rustup-init; do
+            if brew list --formula "$pkg" &>/dev/null; then
+              brew uninstall --ignore-dependencies "$pkg"
+            fi
+          done
 
       - name: run the build
         run: |
@@ -270,39 +284,10 @@ jobs:
           if-no-files-found: ignore
           retention-days: 5
 
-      # We assume roles in two hops here. AssumeRoleWithWebIdentity, the first
-      # hop, does not support setting a property available as a [global AWS context key].
-      #
-      # The second hop, a normal AssumeRole call, supports setting arbitrary
-      # tags. The first hop only has permission to perform this second hop.
-      #
-      # We use the second role assumption to set the `sha` tag to the current
-      # Git commit, which is used in the matching AWS IAM policy to enforce
-      # that we can only write to S3 keys including that SHA. Note that the
-      # attacker-controlled code (this file) sets that tag's value, and
-      # currently there's no enforcement that it is the *right* value. We hope
-      # to improve on this in the future, but the right claim is not currently
-      # available natively in AWS ([supported claims]).
-      #
-      # [global AWS context key]: https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_condition-keys.html
-      # [supported claims]: https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_iam-condition-keys.html#condition-keys-wif
-      - name: assume intermediate artifact role
-        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+      - name: assume artifact role
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-to-assume: arn:aws:iam::890664054962:role/rustc-ci--rust-lang--rust--github
-          aws-region: us-west-1
-          aws-profile: artifacts-src
-        # Should match condition on upload step
-        if: github.event_name == 'push' || env.DEPLOY == '1' || env.DEPLOY_ALT == '1'
-
-      - name: assume final artifact role
-        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
-        env:
-          AWS_PROFILE: artifacts-src
-        with:
-          role-to-assume: arn:aws:iam::890664054962:role/rustc-ci--rust-lang--rust--github-with-sha
-          custom-tags: '{"sha": "${{ github.sha }}"}'
-          role-chaining: true
           aws-region: us-west-1
           aws-profile: artifacts
         # Should match condition on upload step

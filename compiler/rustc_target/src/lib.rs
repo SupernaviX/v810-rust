@@ -9,6 +9,7 @@
 
 // tidy-alphabetical-start
 #![expect(internal_features)]
+#![feature(default_field_values)]
 #![feature(iter_intersperse)]
 #![feature(rustc_attrs)]
 // tidy-alphabetical-end
@@ -164,7 +165,7 @@ macro_rules! target_spec_enum {
         }
 
         impl FromStr for $Name {
-            type Err = core::convert::Infallible;
+            type Err = !;
 
             fn from_str(s: &str) -> Result<Self, Self::Err> {
                 Ok(match s {

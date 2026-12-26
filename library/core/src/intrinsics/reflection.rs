@@ -3,6 +3,8 @@
 //! This are all methods operating on [`TypeId`](core::any::TypeId) which is the
 //! entry point to all compile time reflection.
 
+use crate::marker::DiscriminantKind;
+use crate::mem::type_info::VariantId;
 use crate::ptr;
 
 /// Gets an identifier which is globally unique to the specified type. This
@@ -25,7 +27,7 @@ pub fn type_id<T: ?Sized>() -> crate::any::TypeId;
 /// not implement it.
 #[rustc_intrinsic]
 #[rustc_comptime]
-pub fn type_id_type_of(_id: crate::any::TypeId) -> crate::mem::type_info::Type;
+pub fn type_id_type_of(_id: crate::any::TypeId) -> crate::mem::type_info::TypeKind;
 
 /// Tests (at compile-time) if two [`crate::any::TypeId`] instances identify the
 /// same type. This is necessary because at const-eval time the actual discriminating
@@ -92,6 +94,13 @@ pub fn type_id_element_ty(_id: crate::any::TypeId) -> Option<crate::any::TypeId>
 #[rustc_comptime]
 pub fn type_id_size_of(_id: crate::any::TypeId) -> Option<usize>;
 
+/// Gets the alignment of the type represented by this `TypeId`.
+///
+/// The more user-friendly version of this intrinsic is [`core::any::TypeId::alignment`].
+#[rustc_intrinsic]
+#[rustc_comptime]
+pub fn type_id_align_of(_id: crate::any::TypeId) -> usize;
+
 /// Gets the number of variants of the type represented by this `TypeId`.
 ///
 /// The more user-friendly version of this intrinsic is [`core::any::TypeId::variants`].
@@ -118,6 +127,19 @@ pub fn type_id_variant_reflected_attrs(
     _variant_index: usize,
 ) -> &'static [&'static str];
 
+/// Gets the raw documentation attributes of the variant represented by the base `TypeId` and variant_idx.
+///
+/// The more user-friendly version of this intrinsic is [`core::mem::type_info::VariantId::docs`].
+///
+/// [`TypeId`]: crate::any::TypeId
+#[rustc_intrinsic]
+#[unstable(feature = "core_intrinsics", issue = "none")]
+#[rustc_comptime]
+pub fn type_id_variant_docs(
+    _base: crate::any::TypeId,
+    _variant_index: usize,
+) -> &'static [&'static str];
+
 /// Returns true when the variant represented by the base `TypeId` and variant_idx is non
 /// exhaustive.
 ///
@@ -135,6 +157,15 @@ pub fn type_id_variant_non_exhaustive(base: crate::any::TypeId, variant: usize) 
 #[rustc_intrinsic]
 #[rustc_comptime]
 pub fn type_id_fields(_id: crate::any::TypeId, _variant_index: usize) -> usize;
+
+/// Returns a non empty string when given a `TypeId` which represents a named
+/// item such as struct, enum or trait. Otherwise returns an empty string.
+///
+/// The more user-friendly version of this intrinsic is [`core::any::TypeId::name`].
+#[rustc_intrinsic]
+#[unstable(feature = "core_intrinsics", issue = "none")]
+#[rustc_comptime]
+pub fn type_id_name(_type_id: crate::any::TypeId) -> &'static str;
 
 /// Checks whether this type is non-exhaustive.
 #[rustc_intrinsic]
@@ -154,11 +185,33 @@ pub fn type_id_generics(_id: crate::any::TypeId) -> &'static [crate::mem::type_i
 /// [`FieldRepresentingType`]: crate::field::FieldRepresentingType
 #[rustc_intrinsic]
 #[rustc_comptime]
-pub fn type_id_field_representing_type(
+pub fn type_id_field_representing(
     _id: crate::any::TypeId,
     _variant_index: usize,
     _field_index: usize,
 ) -> crate::any::TypeId;
+
+/// Gets the actual field `TypeId` of the [`FieldRepresentingType`]'s `TypeId`.
+///
+/// The more user-friendly version of this intrinsic is [`core::mem::type_info::FieldId::type_id`].
+///
+/// [`FieldRepresentingType`]: crate::field::FieldRepresentingType
+#[rustc_intrinsic]
+#[unstable(feature = "core_intrinsics", issue = "none")]
+#[rustc_comptime]
+pub fn type_id_field_representing_outer_type_id(
+    _frt_type_id: crate::any::TypeId,
+) -> crate::any::TypeId;
+
+/// Gets the name of the field represented by the [`FieldRepresentingType`]'s `TypeId`.
+///
+/// The more user-friendly version of this intrinsic is [`core::mem::type_info::FieldId::name`].
+///
+/// [`FieldRepresentingType`]: crate::field::FieldRepresentingType
+#[rustc_intrinsic]
+#[unstable(feature = "core_intrinsics", issue = "none")]
+#[rustc_comptime]
+pub fn type_id_field_representing_field_offset(_frt_type_id: crate::any::TypeId) -> usize;
 
 /// Given a `TypeId` that represents a pointer this returns the `TypeId` which that pointer
 /// points to. When called on anything else this returns None.
@@ -176,6 +229,14 @@ pub fn type_id_points_to(_id: crate::any::TypeId) -> Option<crate::any::TypeId>;
 #[rustc_comptime]
 pub fn type_id_points_mutably(_id: crate::any::TypeId) -> bool;
 
+/// Given a `TypeId` that represents a dyn trait returns an [`core::mem::type_info::DynTrait`]. When called on
+/// something else this returns `None`.
+///
+/// The more user-friendly version of this intrinsic is [`core::any::TypeId::dyn_trait`].
+#[rustc_intrinsic]
+#[rustc_comptime]
+pub fn type_id_dyn_trait(_type_id: crate::any::TypeId) -> Option<crate::mem::type_info::DynTrait>;
+
 /// Given a `TypeId` that represents a function pointer returns an [`core::mem::type_info::FnPtr`].
 /// When called on something else this returns `None`.
 ///
@@ -190,3 +251,76 @@ pub fn type_id_function_ptr(_type_id: crate::any::TypeId) -> Option<crate::mem::
 #[rustc_intrinsic]
 #[rustc_comptime]
 pub fn type_id_reflected_attrs(_type_id: crate::any::TypeId) -> &'static [&'static str];
+
+/// Returns the raw documentation attributes given a `TypeId` which represents a structure, enumeration, union or `FieldId`.
+///
+/// The more user-friendly version of this intrinsic is [`core::any::TypeId::docs`].
+#[rustc_intrinsic]
+#[unstable(feature = "core_intrinsics", issue = "none")]
+#[rustc_comptime]
+pub fn type_id_docs(_type_id: crate::any::TypeId) -> &'static [&'static str];
+
+/// Returns a function pointer of type `P` to the function item type `TypeId` represents. Returns `None` if `TypeId` is
+/// not a function item or if `P` does not match the function's pointer type.
+///
+/// The more user-friendly version of this intrinsic is [`core::any::TypeId::fn_def_to_fn_ptr`].
+#[rustc_intrinsic]
+#[unstable(feature = "core_intrinsics", issue = "none")]
+#[rustc_comptime]
+pub fn type_id_fn_def_to_fn_ptr<P>(_type_id: crate::any::TypeId) -> Option<P>;
+
+/// Returns a `NonNull<Code>` to the function type `TypeId` represents. Returns `None` if `TypeId` is not a function item.
+#[rustc_intrinsic]
+#[unstable(feature = "core_intrinsics", issue = "none")]
+#[rustc_comptime]
+pub fn type_id_fn_def_to_code(
+    _type_id: crate::any::TypeId,
+) -> Option<crate::ptr::NonNull<crate::ops::Code>>;
+
+/// Returns the `TypeId` of a non generic function item type of an inherently associated function named `name` on the struct, enum or union that
+/// `TypeId` represents. Returns `None` if no such inherent function exists, or if `self` does not represent a struct, enum or union.
+///
+/// The more user-friendly version of this intrinsic is [`core::any::TypeId::get_impl_fn_ty`].
+#[rustc_intrinsic]
+#[unstable(feature = "core_intrinsics", issue = "none")]
+#[rustc_comptime]
+pub fn type_id_get_impl_fn_ty(
+    _type_id: crate::any::TypeId,
+    _name: &'static str,
+) -> Option<crate::any::TypeId>;
+
+/// Returns the `TypeId` and raw data pointer to the value of an inherenlty associated constant named `name` on the struct, enum or union that
+/// `TypeId` represents. Returns `None` if no such inherent constant exists, or if `self` does not represent a struct, enum or union.
+///
+/// The more user-friendly version of this intrinsic is [`core::any::TypeId::get_impl_const`].
+#[rustc_intrinsic]
+#[unstable(feature = "core_intrinsics", issue = "none")]
+#[rustc_comptime]
+pub fn type_id_get_impl_const(
+    _type_id: crate::any::TypeId,
+    _name: &'static str,
+) -> Option<(crate::any::TypeId, *const ())>;
+
+/// Returns a function pointer used to get the `VariantId` of an enum at runtime.
+///
+/// # Safety
+/// See [`core::any::TypeId::variant_getter`].
+///
+/// # Note
+/// The more user-friendly version of this intrinsic is [`core::any::TypeId::variant_getter`]
+#[rustc_intrinsic]
+#[unstable(feature = "core_intrinsics", issue = "none")]
+#[rustc_comptime]
+pub fn type_id_variant_getter(_type_id: crate::any::TypeId) -> unsafe fn(*const ()) -> VariantId;
+
+/// **Please do not use this intrinsic directly.**
+///
+/// This returns a lookup table for converting between VariantId and Discriminant. This is used
+/// internally by [`variant_getter`](core::any::TypeId::variant_getter).
+///
+/// The user-friendly way to get the `VariantId` of an enum at runtime is using
+/// the function pointer returned by [`core::any::TypeId::variant_getter`].
+#[rustc_intrinsic]
+#[unstable(feature = "core_intrinsics", issue = "none")]
+#[rustc_comptime]
+pub fn type_id_variant_lookup_table<T>() -> &'static [<T as DiscriminantKind>::Discriminant];

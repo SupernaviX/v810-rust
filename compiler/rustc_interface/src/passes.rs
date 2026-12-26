@@ -29,6 +29,7 @@ use rustc_lint::{BufferedEarlyLint, EarlyCheckNode, LintStore, unerased_lint_sto
 use rustc_metadata::EncodedMetadata;
 use rustc_metadata::creader::CStore;
 use rustc_middle::arena::Arena;
+use rustc_middle::dep_graph::IncrCompSession;
 use rustc_middle::middle::resolve::{ResolverAstLowering, ResolverGlobalCtxt};
 use rustc_middle::ty::{self, RegisteredTools, TyCtxt};
 use rustc_middle::util::Providers;
@@ -36,13 +37,13 @@ use rustc_parse::lexer::StripTokens;
 use rustc_parse::{new_parser_from_file, new_parser_from_source_str, unwrap_or_emit_fatal};
 use rustc_passes::{abi_test, input_stats, layout_test};
 use rustc_resolve::{Resolver, ResolverOutputs};
-use rustc_session::config::{Input, Offload, OutFileName, OutputFilenames, OutputType};
+use rustc_session::Session;
+use rustc_session::config::{Input, Offload, OutFileName, OutputFilenames};
 use rustc_session::diagnostics::feature_err;
-use rustc_session::output::{filename_for_input, invalid_output_for_target};
+use rustc_session::output::{OutputType, filename_for_input, invalid_output_for_target};
 use rustc_session::search_paths::PathKind;
-use rustc_session::{IncrCompSession, Session};
 use rustc_span::{
-    DUMMY_SP, ErrorGuaranteed, ExpnKind, SourceFileHash, SourceFileHashAlgorithm, Span, Symbol, sym,
+    DUMMY_SP, ErrorGuaranteed, ExpnKind, FileName, SourceFileHash, Span, Symbol, sym,
 };
 use rustc_structures::CrateType;
 use rustc_trait_selection::{solve, traits};
@@ -77,9 +78,14 @@ pub fn parse<'a>(sess: &'a Session) -> ast::Crate {
             guar.raise_fatal();
         });
 
+    let crate_root = match sess.io.input.file_name(sess) {
+        FileName::Real(path) | FileName::DocTest(path, _) => Some(path),
+        _ => None,
+    };
     rustc_builtin_macros::cmdline_attrs::inject(
         &mut krate,
         &sess.psess,
+        crate_root,
         &sess.opts.unstable_opts.crate_attr,
     );
 
@@ -118,12 +124,11 @@ impl LintStoreExpand for LintStoreExpandImpl<'_> {
         sess: &Session,
         features: &Features,
         registered_lint_tools: &RegisteredTools,
-        node_id: ast::NodeId,
         attrs: &[ast::Attribute],
         items: &[Box<ast::Item>],
         name: Symbol,
     ) {
-        let check_node = EarlyCheckNode::LoadedMod(node_id, attrs, items);
+        let check_node = EarlyCheckNode::LoadedMod(attrs, items);
         pre_expansion_lint(sess, features, self.0, registered_lint_tools, check_node, name);
     }
 }
@@ -570,8 +575,13 @@ fn output_conflicts_with_dir(output_paths: &[PathBuf]) -> Option<&PathBuf> {
 }
 
 fn escape_dep_filename(filename: &str) -> String {
-    // Apparently clang and gcc *only* escape spaces:
-    // https://llvm.org/klaus/clang/commit/9d50634cfc268ecc9a7250226dd5ca0e945240d4
+    // FIXME: currently we only escape spaces.
+    //
+    // Clang does more than this:
+    // <https://github.com/llvm/llvm-project/blob/5d4cb0237c14700a3dd82c12090c122bf15c4c62/clang/lib/Basic/MakeSupport.cpp#L105-L118>
+    //
+    // And GCC does more than this:
+    // <https://github.com/gcc-mirror/gcc/blob/54d7f3a23fe7ba7e2689e13f7954f2deee3e9d54/libcpp/mkdeps.cc#L150-L181>
     filename.replace(' ', "\\ ")
 }
 
@@ -601,8 +611,8 @@ fn write_out_deps(tcx: TyCtxt<'_>, outputs: &OutputFilenames, out_filenames: &[P
     let deps_filename = deps_output.as_path();
 
     let result = try {
-        // Build a list of files used to compile the output and
-        // write Makefile-compatible dependency rules
+        // Build a list of files used to compile the output and write Makefile-compatible
+        // dependency rules. The filename keys (stored as strings) are *unescaped*.
         let mut files: IndexMap<String, (u64, Option<SourceFileHash>)> = sess
             .source_map()
             .files()
@@ -611,7 +621,7 @@ fn write_out_deps(tcx: TyCtxt<'_>, outputs: &OutputFilenames, out_filenames: &[P
             .filter(|fmap| !fmap.is_imported())
             .map(|fmap| {
                 (
-                    escape_dep_filename(&fmap.name.prefer_local_unconditionally().to_string()),
+                    fmap.name.prefer_local_unconditionally().to_string(),
                     (
                         // This needs to be unnormalized,
                         // as external tools wouldn't know how rustc normalizes them
@@ -624,65 +634,43 @@ fn write_out_deps(tcx: TyCtxt<'_>, outputs: &OutputFilenames, out_filenames: &[P
 
         let checksum_hash_algo = sess.opts.unstable_opts.checksum_hash_algorithm;
 
-        // Account for explicitly marked-to-track files
-        // (e.g. accessed in proc macros).
-        let file_depinfo = sess.file_depinfo.borrow();
+        // The added files will be used to declare dependencies between files in a
+        // Makefile-like output.
+        let mut add_file = |path: &Path| {
+            let len_and_hash = match checksum_hash_algo.and_then(|algo| {
+                fs::File::open(path)
+                    .and_then(|mut file| SourceFileHash::new(algo, &mut file).map(|h| (file, h)))
+                    .and_then(|(file, h)| file.metadata().map(|m| (m.len(), h)))
+                    .map_err(|e| {
+                        tracing::error!(
+                            "failed to compute checksum, omitting it from dep-info {} {e}",
+                            path.display()
+                        )
+                    })
+                    .ok()
+            }) {
+                Some((file_len, checksum)) => (file_len, Some(checksum)),
+                None => (0, None),
+            };
+            files.insert(path.to_string_lossy().into_owned(), len_and_hash);
+        };
 
-        let normalize_path = |path: PathBuf| escape_dep_filename(&path.to_string_lossy());
-
-        // The entries will be used to declare dependencies between files in a
-        // Makefile-like output, so the iteration order does not matter.
-        fn hash_iter_files<P: AsRef<Path>>(
-            it: impl Iterator<Item = P>,
-            checksum_hash_algo: Option<SourceFileHashAlgorithm>,
-        ) -> impl Iterator<Item = (P, (u64, Option<SourceFileHash>))> {
-            it.map(move |path| {
-                match checksum_hash_algo.and_then(|algo| {
-                    fs::File::open(path.as_ref())
-                        .and_then(|mut file| {
-                            SourceFileHash::new(algo, &mut file).map(|h| (file, h))
-                        })
-                        .and_then(|(file, h)| file.metadata().map(|m| (m.len(), h)))
-                        .map_err(|e| {
-                            tracing::error!(
-                                "failed to compute checksum, omitting it from dep-info {} {e}",
-                                path.as_ref().display()
-                            )
-                        })
-                        .ok()
-                }) {
-                    Some((file_len, checksum)) => (path, (file_len, Some(checksum))),
-                    None => (path, (0, None)),
-                }
-            })
+        // Account for explicitly marked-to-track files (e.g. accessed in proc macros).
+        for path_sym in sess.file_depinfo.borrow().iter() {
+            add_file(Path::new(path_sym.as_str()));
         }
-
-        let extra_tracked_files = hash_iter_files(
-            file_depinfo.iter().map(|path_sym| normalize_path(PathBuf::from(path_sym.as_str()))),
-            checksum_hash_algo,
-        );
-        files.extend(extra_tracked_files);
 
         // We also need to track used PGO profile files
         if let Some(ref profile_instr) = sess.opts.cg.profile_use {
-            files.extend(hash_iter_files(
-                iter::once(normalize_path(profile_instr.as_path().to_path_buf())),
-                checksum_hash_algo,
-            ));
+            add_file(profile_instr.as_path());
         }
         if let Some(ref profile_sample) = sess.opts.cg.profile_sample_use {
-            files.extend(hash_iter_files(
-                iter::once(normalize_path(profile_sample.as_path().to_path_buf())),
-                checksum_hash_algo,
-            ));
+            add_file(profile_sample.as_path());
         }
 
         // Debugger visualizer files
         for debugger_visualizer in tcx.debugger_visualizers(LOCAL_CRATE) {
-            files.extend(hash_iter_files(
-                iter::once(normalize_path(debugger_visualizer.path.clone().unwrap())),
-                checksum_hash_algo,
-            ));
+            add_file(debugger_visualizer.path.as_deref().unwrap());
         }
 
         if sess.binary_dep_depinfo() {
@@ -690,50 +678,29 @@ fn write_out_deps(tcx: TyCtxt<'_>, outputs: &OutputFilenames, out_filenames: &[P
                 if backend.contains('.') {
                     // If the backend name contain a `.`, it is the path to an external dynamic
                     // library. If not, it is not a path.
-                    files.extend(hash_iter_files(
-                        iter::once(backend.to_string()),
-                        checksum_hash_algo,
-                    ));
+                    add_file(Path::new(backend));
                 }
             }
 
             for &cnum in tcx.crates(()) {
-                let source = tcx.used_crate_source(cnum);
-                if let Some(path) = &source.dylib {
-                    files.extend(hash_iter_files(
-                        iter::once(escape_dep_filename(&path.display().to_string())),
-                        checksum_hash_algo,
-                    ));
-                }
-                if let Some(path) = &source.rlib {
-                    files.extend(hash_iter_files(
-                        iter::once(escape_dep_filename(&path.display().to_string())),
-                        checksum_hash_algo,
-                    ));
-                }
-                if let Some(path) = &source.rmeta {
-                    files.extend(hash_iter_files(
-                        iter::once(escape_dep_filename(&path.display().to_string())),
-                        checksum_hash_algo,
-                    ));
+                for path in tcx.used_crate_source(cnum).paths() {
+                    add_file(path);
                 }
             }
         }
 
+        // Filenames in makefile rules must be *escaped*.
         let write_deps_to_file = |file: &mut dyn Write| -> io::Result<()> {
+            let escaped_files: Vec<_> = files.keys().map(|f| escape_dep_filename(f)).collect();
+            let deps = escaped_files.join(" ");
             for path in out_filenames {
-                writeln!(
-                    file,
-                    "{}: {}\n",
-                    path.display(),
-                    files.keys().map(String::as_str).intersperse(" ").collect::<String>()
-                )?;
+                writeln!(file, "{}: {}\n", escape_dep_filename(&path.to_string_lossy()), deps)?;
             }
 
             // Emit a fake target for each input file to the compilation. This
             // prevents `make` from spitting out an error if a file is later
             // deleted. For more info see #28735
-            for path in files.keys() {
+            for path in escaped_files {
                 writeln!(file, "{path}:")?;
             }
 
@@ -757,15 +724,17 @@ fn write_out_deps(tcx: TyCtxt<'_>, outputs: &OutputFilenames, out_filenames: &[P
                 }
             }
 
-            // If caller requested this information, add special comments about source file checksums.
-            // These are not necessarily the same checksums as was used in the debug files.
-            if sess.opts.unstable_opts.checksum_hash_algorithm().is_some() {
+            // If the caller requested this information, add special comments about source file
+            // checksums. These are not necessarily the same checksums as was used in the debug
+            // files.
+            if checksum_hash_algo.is_some() {
                 files
                     .iter()
                     .filter_map(|(path, (file_len, hash_algo))| {
                         hash_algo.map(|hash_algo| (path, file_len, hash_algo))
                     })
                     .try_for_each(|(path, file_len, checksum_hash)| {
+                        // This filename is *not escaped*.
                         writeln!(file, "# checksum:{checksum_hash} file_len:{file_len} {path}")
                     })?;
             }
@@ -901,9 +870,32 @@ pub fn write_interface<'tcx>(tcx: TyCtxt<'tcx>) {
     }
 }
 
+pub fn finish_and_emit_metadata<'tcx>(tcx: TyCtxt<'tcx>) -> EncodedMetadata {
+    // Hook for tests.
+    if let Some((def_id, _)) = tcx.entry_fn(())
+        && find_attr!(tcx, def_id, RustcDelayedBugFromInsideQuery)
+    {
+        tcx.ensure_ok().trigger_delayed_bug(def_id);
+    }
+
+    // Don't encode metadata or do code generation if there were any errors.
+    // Likewise if there were any delayed bugs, because both will likely cause
+    // more ICEs, obscuring the original problem.
+    if let Some(guar) = tcx.sess.dcx().has_errors_or_delayed_bugs() {
+        guar.raise_fatal();
+    }
+
+    let metadata = match rustc_metadata::fs::encode_and_write_metadata(tcx) {
+        Ok(metadata) => metadata,
+        Err(guar) => guar.raise_fatal(),
+    };
+
+    metadata
+}
+
 pub static DEFAULT_QUERY_PROVIDERS: LazyLock<Providers> = LazyLock::new(|| {
     let providers = &mut Providers::default();
-    providers.queries.analysis = analysis;
+    providers.queries.required_analysis = run_required_analyses;
     providers.queries.resolver_for_lowering_raw = resolver_for_lowering_raw;
     providers.queries.stripped_cfg_items = |tcx, _| &tcx.resolutions(()).stripped_cfg_items[..];
     providers.queries.get_lang_items = |tcx, ()| &tcx.resolutions(()).lang_items;
@@ -985,8 +977,9 @@ pub fn create_and_enter_global_ctxt<T, F: for<'tcx> FnOnce(TyCtxt<'tcx>) -> T>(
     // incr. comp. yet.
     dep_graph.assert_ignored();
 
-    let query_result_on_disk_cache =
-        rustc_incremental::load_query_result_cache(sess, incr_comp_session.as_ref());
+    let query_result_on_disk_cache = incr_comp_session.as_ref().map(|incr_comp_session| {
+        rustc_incremental::load_query_result_cache(sess, incr_comp_session)
+    });
 
     let codegen_backend = &compiler.codegen_backend;
     let mut providers = *DEFAULT_QUERY_PROVIDERS;
@@ -1109,7 +1102,7 @@ pub fn emit_delayed_lints(tcx: TyCtxt<'_>) {
 
 /// Runs all analyses that we guarantee to run, even if errors were reported in earlier analyses.
 /// This function never fails.
-fn run_required_analyses(tcx: TyCtxt<'_>) {
+fn run_required_analyses(tcx: TyCtxt<'_>, (): ()) {
     if tcx.sess.opts.unstable_opts.input_stats {
         rustc_passes::input_stats::print_hir_stats(tcx);
     }
@@ -1167,13 +1160,18 @@ fn run_required_analyses(tcx: TyCtxt<'_>) {
 
     sess.time("MIR_checking", || {
         tcx.par_hir_body_owners(|def_id| {
+            if tcx.is_intrinsic_that_must_be_overridden(def_id) {
+                return; // there is no MIR body that we can check
+            }
+            // `is_trivial_const` will fail if any `unsafe` is present, which means we can check
+            // this before `check_unsafety`.
+            if tcx.is_trivial_const(def_id) {
+                return; // we will never look at the MIR for trivial consts, so avoid building it
+            }
             let not_typeck_child = !tcx.is_typeck_child(def_id.to_def_id());
             if not_typeck_child {
                 // Child unsafety and borrowck happens together with the parent
                 tcx.ensure_ok().check_unsafety(def_id);
-            }
-            if tcx.is_trivial_const(def_id) {
-                return;
             }
             if not_typeck_child {
                 tcx.ensure_ok().mir_borrowck(def_id);
@@ -1211,8 +1209,8 @@ fn run_required_analyses(tcx: TyCtxt<'_>) {
 
 /// Runs the type-checking, region checking and other miscellaneous analysis
 /// passes on the crate.
-fn analysis(tcx: TyCtxt<'_>, (): ()) {
-    run_required_analyses(tcx);
+pub fn full_analysis(tcx: TyCtxt<'_>) {
+    tcx.ensure_ok().required_analysis(());
 
     let sess = tcx.sess;
 
@@ -1287,7 +1285,9 @@ fn analysis(tcx: TyCtxt<'_>, (): ()) {
     if tcx.sess.opts.unstable_opts.validate_mir {
         sess.time("ensuring_final_MIR_is_computable", || {
             tcx.par_hir_body_owners(|def_id| {
-                if !tcx.is_trivial_const(def_id) {
+                if !tcx.is_trivial_const(def_id)
+                    && !tcx.is_intrinsic_that_must_be_overridden(def_id)
+                {
                     tcx.instance_mir(ty::InstanceKind::Item(def_id.into()));
                 }
             });
@@ -1300,55 +1300,50 @@ fn analysis(tcx: TyCtxt<'_>, (): ()) {
 pub(crate) fn start_codegen<'tcx>(
     codegen_backend: &dyn CodegenBackend,
     tcx: TyCtxt<'tcx>,
-) -> (Box<dyn Any>, CrateInfo, EncodedMetadata) {
+) -> (Box<dyn Any>, CrateInfo) {
     tcx.sess.timings.start_section(tcx.sess.dcx(), TimingSection::Codegen);
-
-    // Hook for tests.
-    if let Some((def_id, _)) = tcx.entry_fn(())
-        && find_attr!(tcx, def_id, RustcDelayedBugFromInsideQuery)
-    {
-        tcx.ensure_ok().trigger_delayed_bug(def_id);
-    }
-
     // Don't run this test assertions when not doing codegen. Compiletest tries to build
     // build-fail tests in check mode first and expects it to not give an error in that case.
     if tcx.sess.opts.output_types.should_codegen() {
         rustc_symbol_mangling::test::dump_symbol_names_and_def_paths(tcx);
     }
 
-    // Don't do code generation if there were any errors. Likewise if
-    // there were any delayed bugs, because codegen will likely cause
-    // more ICEs, obscuring the original problem.
-    if let Some(guar) = tcx.sess.dcx().has_errors_or_delayed_bugs() {
-        guar.raise_fatal();
-    }
-
     info!("Pre-codegen\n{:?}", tcx.debug_stats());
 
-    let metadata = match rustc_metadata::fs::encode_and_write_metadata(tcx) {
-        Ok(metadata) => metadata,
-        Err(guar) => guar.raise_fatal(),
-    };
-
-    let is_host_metadata = tcx
+    // This is placeholder logic waiting for UI improvements. We emit the host metadata if:
+    // - This is a host metadata only build triggered with a path (`-Zoffload=HostMetadata=<path>`)
+    // - Or to the default path if `-Zoffload=Host` is passed during a build
+    // We also avoid running the codegen backend if this is a host metadata only run.
+    let offload_host_metadata = tcx
         .sess
         .opts
         .unstable_opts
         .offload
         .iter()
-        .any(|o| matches!(o, rustc_session::config::Offload::HostMetadata(_)));
+        .find_map(|o| if let Offload::HostMetadata(path) = o { Some(path) } else { None });
+
+    let run_codegen_backend = !tcx.sess.opts.unstable_opts.no_codegen
+        && tcx.sess.opts.output_types.should_codegen()
+        && offload_host_metadata.is_none();
+
+    let is_offload_host = tcx.sess.opts.unstable_opts.offload.contains(&Offload::Host);
+
+    let offload_path = if let Some(path) = offload_host_metadata {
+        Some(PathBuf::from(path))
+    } else if is_offload_host && run_codegen_backend {
+        Some(tcx.output_filenames(()).with_extension("roffload"))
+    } else {
+        None
+    };
 
     let codegen = tcx.sess.time("codegen_crate", || {
-        if tcx.sess.opts.unstable_opts.no_codegen
-            || !tcx.sess.opts.output_types.should_codegen()
-            || is_host_metadata
-        {
+        if let Some(path) = offload_path {
+            let partitions = tcx.collect_and_partition_mono_items(());
+            rustc_monomorphize::pick_kernels_and_write_manifest(tcx, partitions, &path);
+        }
+
+        if !run_codegen_backend {
             tcx.sess.dcx().abort_if_errors();
-
-            if is_host_metadata {
-                rustc_monomorphize::write_host_metadata_offload_manifest(tcx);
-            }
-
             // Linker::link will skip join_codegen in case of a `CompiledModules` Any value.
             Box::new(CompiledModules { modules: vec![], allocator_module: None })
         } else {
@@ -1366,7 +1361,7 @@ pub(crate) fn start_codegen<'tcx>(
 
     let crate_info = CrateInfo::new(tcx, codegen_backend.target_cpu(tcx.sess));
 
-    (codegen, crate_info, metadata)
+    (codegen, crate_info)
 }
 
 /// Compute and validate the crate name.

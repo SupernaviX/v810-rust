@@ -16,13 +16,15 @@ use rustc_middle::mir::interpret::{GlobalAlloc, PointerArithmetic, Scalar};
 use rustc_middle::ty::{Instance, TyCtxt};
 use rustc_session::{PointerAuthAddressDiscriminator, PointerAuthSchema};
 use rustc_span::bug;
+use smallvec::SmallVec;
 use tracing::debug;
 
 use crate::consts::{IsInitOrFini, IsStatic, const_alloc_to_llvm};
 pub(crate) use crate::context::CodegenCx;
 use crate::context::{GenericCx, SCx};
 use crate::llvm::{
-    self, BasicBlock, ConstantInt, FALSE, TRUE, ToLlvmBool, Type, TypeKind, Value, const_ptr_auth,
+    self, BasicBlock, ConstantInt, FALSE, FunctionSignature, TRUE, ToLlvmBool, Type, TypeKind,
+    Value, const_ptr_auth,
 };
 
 pub(crate) fn maybe_sign_fn_ptr<'ll, 'tcx>(
@@ -124,19 +126,41 @@ impl<'ll> Funclet<'ll> {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct PhiBuilder<'ll> {
+    // `values` and `blocks` must always be the same length, with `values[i]` being the value for
+    // `blocks[i]`.
+    values: SmallVec<[Value<'ll>; 2]>,
+    blocks: SmallVec<[&'ll BasicBlock; 2]>,
+}
+
+impl<'ll> PhiBuilder<'ll> {
+    pub(crate) fn add_input(&mut self, block: &'ll BasicBlock, value: Value<'ll>) {
+        self.values.push(value);
+        self.blocks.push(block);
+    }
+
+    pub(crate) fn build(&self) -> (&[Value<'ll>], &[&'ll BasicBlock]) {
+        assert!(!self.values.is_empty(), "empty `PhiBuilder`");
+        assert_eq!(self.values.len(), self.blocks.len());
+        (&self.values, &self.blocks)
+    }
+}
+
 impl<'ll, CX: Borrow<SCx<'ll>>> BackendTypes for GenericCx<'ll, CX> {
     // FIXME(eddyb) replace this with a `Function` "subclass" of `Value`.
     type Function = Value<'ll>;
     type BasicBlock = &'ll BasicBlock;
     type Funclet = Funclet<'ll>;
+    type PhiBuilder = PhiBuilder<'ll>;
 
     type Value = Value<'ll>;
     type Type = Type<'ll>;
-    type FunctionSignature = Type<'ll>;
+    type FunctionSignature = FunctionSignature<'ll>;
 
-    type DIScope = &'ll llvm::debuginfo::DIScope;
-    type DILocation = &'ll llvm::debuginfo::DILocation;
-    type DIVariable = &'ll llvm::debuginfo::DIVariable;
+    type DIScope = llvm::Metadata<'ll>;
+    type DILocation = llvm::Metadata<'ll>;
+    type DIVariable = llvm::Metadata<'ll>;
 }
 
 impl<'ll, CX: Borrow<SCx<'ll>>> GenericCx<'ll, CX> {
@@ -168,8 +192,12 @@ impl<'ll, CX: Borrow<SCx<'ll>>> GenericCx<'ll, CX> {
         unsafe { llvm::LLVMConstNull(t) }
     }
 
-    pub(crate) fn const_struct(&self, elts: &[Value<'ll>], packed: bool) -> Value<'ll> {
-        struct_in_context(self.llcx(), elts, packed)
+    pub(crate) fn const_struct(&self, elts: &[Value<'ll>]) -> Value<'ll> {
+        struct_in_context(self.llcx(), elts, false)
+    }
+
+    pub(crate) fn const_packed_struct(&self, elts: &[Value<'ll>]) -> Value<'ll> {
+        struct_in_context(self.llcx(), elts, true)
     }
 }
 
@@ -177,17 +205,14 @@ impl<'ll, 'tcx> CodegenCx<'ll, 'tcx> {
     pub(crate) fn alloc_to_backend(
         &self,
         global_alloc: GlobalAlloc<'tcx>,
-        need_symbol_name: bool,
         schema: Option<&PointerAuthSchema>,
     ) -> Result<Value<'ll>, u64> {
-        let alloc = match global_alloc {
-            GlobalAlloc::Function { instance, .. } => {
-                return Ok(self.get_fn_addr(instance, schema));
-            }
+        match global_alloc {
+            GlobalAlloc::Function { instance, .. } => Ok(self.get_fn_addr(instance, schema)),
             GlobalAlloc::Static(def_id) => {
                 assert!(self.tcx.is_static(def_id));
                 assert!(!self.tcx.is_thread_local_static(def_id));
-                return Ok(
+                Ok(
                     // `alloc_to_backend` might be called by `global_asm!` codegen. In which case
                     // `global_asm!` would need to find the renamed statics to use for symbol name.
                     self.renamed_statics
@@ -195,12 +220,12 @@ impl<'ll, 'tcx> CodegenCx<'ll, 'tcx> {
                         .get(&def_id)
                         .copied()
                         .unwrap_or_else(|| self.get_static(def_id)),
-                );
+                )
             }
             GlobalAlloc::TypeId { .. } => {
                 // Drop the provenance, the offset contains the bytes of the hash, so
                 // just return 0 as base address.
-                return Err(0);
+                Err(0)
             }
 
             GlobalAlloc::Memory(alloc) => {
@@ -211,53 +236,33 @@ impl<'ll, 'tcx> CodegenCx<'ll, 'tcx> {
                     return Err(alloc.inner().align.bytes());
                 }
 
-                alloc
-            }
-            GlobalAlloc::VTable(ty, dyn_ty) => {
-                self.tcx
-                    .global_alloc(self.tcx.vtable_allocation((
-                        ty,
-                        dyn_ty.principal().map(|principal| {
-                            self.tcx.instantiate_bound_regions_with_erased(principal)
-                        }),
-                    )))
-                    .unwrap_memory()
-            }
-        };
+                let init = const_alloc_to_llvm(self, alloc.inner(), IsStatic::No, IsInitOrFini::No);
+                let alloc = alloc.inner();
 
-        let init = const_alloc_to_llvm(self, alloc.inner(), IsStatic::No, IsInitOrFini::No);
-        let alloc = alloc.inner();
+                let value = match alloc.mutability {
+                    Mutability::Mut => self.static_addr_of_mut(init, alloc.align, None),
+                    Mutability::Not => self.static_addr_of_impl(init, alloc.align, None),
+                };
 
-        if need_symbol_name {
-            // If a symbol name is needed, use `static_addr_of_mut` so we can give it unique symbol names.
-            let value = self.static_addr_of_mut(init, alloc.align, None);
-            if alloc.mutability.is_not() {
-                llvm::set_global_constant(value, true);
+                if !self.sess().fewer_names() && llvm::get_value_name(value).is_empty() {
+                    let hash = self.tcx.with_stable_hashing_context(|mut hcx| {
+                        let mut hasher = StableHasher::new();
+                        alloc.stable_hash(&mut hcx, &mut hasher);
+                        hasher.finish::<Hash128>()
+                    });
+                    llvm::set_value_name(value, format!("alloc_{hash:032x}").as_bytes());
+                }
+
+                Ok(value)
             }
+            GlobalAlloc::VTable(self_ty, dyn_ty) => {
+                let principal = dyn_ty
+                    .principal()
+                    .map(|principal| self.tcx.instantiate_bound_regions_with_erased(principal));
 
-            // Even though we're generating with internal linkage, this symbol name still needs to
-            // be globally unique. LTO can rename symbol names if there are duplicates, but the
-            // names inserted into global asm as text cannot be updated.
-            let name = self.generate_global_symbol_name();
-            llvm::set_value_name(value, name.as_bytes());
-            llvm::set_linkage(value, llvm::Linkage::InternalLinkage);
-            return Ok(value);
+                Ok(rustc_codegen_ssa::meth::get_vtable(self, self_ty, principal))
+            }
         }
-
-        let value = match alloc.mutability {
-            Mutability::Mut => self.static_addr_of_mut(init, alloc.align, None),
-            _ => self.static_addr_of_impl(init, alloc.align, None),
-        };
-        if !self.sess().fewer_names() && llvm::get_value_name(value).is_empty() {
-            let hash = self.tcx.with_stable_hashing_context(|mut hcx| {
-                let mut hasher = StableHasher::new();
-                alloc.stable_hash(&mut hcx, &mut hasher);
-                hasher.finish::<Hash128>()
-            });
-            llvm::set_value_name(value, format!("alloc_{hash:032x}").as_bytes());
-        }
-
-        Ok(value)
     }
 }
 
@@ -374,10 +379,6 @@ impl<'ll, 'tcx> ConstCodegenMethods for CodegenCx<'ll, 'tcx> {
         (str_global, self.const_usize(len as u64))
     }
 
-    fn const_struct(&self, elts: &[Value<'ll>], packed: bool) -> Value<'ll> {
-        struct_in_context(self.llcx, elts, packed)
-    }
-
     fn const_vector(&self, elts: &[Value<'ll>]) -> Value<'ll> {
         let len = c_uint::try_from(elts.len()).expect("LLVMConstVector elements len overflow");
         unsafe { llvm::LLVMConstVector(elts.as_ptr(), len) }
@@ -421,7 +422,7 @@ impl<'ll, 'tcx> ConstCodegenMethods for CodegenCx<'ll, 'tcx> {
                 let (prov, offset) = ptr.prov_and_relative_offset();
                 let global_alloc = self.tcx.global_alloc(prov.alloc_id());
                 let base_addr_space = global_alloc.address_space(self);
-                let base_addr = match self.alloc_to_backend(global_alloc, false, schema) {
+                let base_addr = match self.alloc_to_backend(global_alloc, schema) {
                     Ok(base_addr) => base_addr,
                     Err(base_addr) => {
                         let val = base_addr.wrapping_add(offset.bytes());
@@ -434,7 +435,7 @@ impl<'ll, 'tcx> ConstCodegenMethods for CodegenCx<'ll, 'tcx> {
                     }
                 };
                 let llval = unsafe {
-                    llvm::LLVMConstInBoundsGEP2(
+                    llvm::LLVMConstGEP2(
                         self.type_i8(),
                         // Cast to the required address space if necessary
                         self.const_pointercast(base_addr, self.type_ptr_ext(base_addr_space)),
@@ -451,7 +452,11 @@ impl<'ll, 'tcx> ConstCodegenMethods for CodegenCx<'ll, 'tcx> {
         }
     }
 
-    fn const_ptr_byte_offset(&self, base_addr: Self::Value, offset: abi::Size) -> Self::Value {
+    fn const_ptr_byte_offset_inbounds(
+        &self,
+        base_addr: Self::Value,
+        offset: abi::Size,
+    ) -> Self::Value {
         unsafe {
             llvm::LLVMConstInBoundsGEP2(
                 self.type_i8(),

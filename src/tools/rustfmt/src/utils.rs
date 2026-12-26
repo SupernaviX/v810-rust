@@ -555,14 +555,15 @@ pub(crate) fn is_block_expr(context: &RewriteContext<'_>, expr: &ast::Expr, repr
         | ast::ExprKind::Loop(..)
         | ast::ExprKind::ForLoop { .. }
         | ast::ExprKind::TryBlock(..)
-        | ast::ExprKind::Match(..) => repr.contains('\n'),
+        | ast::ExprKind::Match(..)
+        | ast::ExprKind::ViewProjection(..) => repr.contains('\n'),
         ast::ExprKind::Paren(ref expr)
         | ast::ExprKind::Binary(_, _, ref expr)
         | ast::ExprKind::Index(_, ref expr, _)
         | ast::ExprKind::Unary(_, ref expr)
         | ast::ExprKind::Try(ref expr)
         | ast::ExprKind::Yield(YieldKind::Prefix(Some(ref expr)))
-        | ast::ExprKind::GcaMacro(ref expr) => is_block_expr(context, expr, repr),
+        | ast::ExprKind::Gca(ref expr) => is_block_expr(context, expr, repr),
         ast::ExprKind::Closure(ref closure) => is_block_expr(context, &closure.body, repr),
         // This can only be a string lit
         ast::ExprKind::Lit(_) => {
@@ -582,6 +583,7 @@ pub(crate) fn is_block_expr(context: &RewriteContext<'_>, expr: &ast::Expr, repr
         | ast::ExprKind::InlineAsm(..)
         | ast::ExprKind::Move(..)
         | ast::ExprKind::OffsetOf(..)
+        | ast::ExprKind::RawHandle(..)
         | ast::ExprKind::UnsafeBinderCast(..)
         | ast::ExprKind::Let(..)
         | ast::ExprKind::Path(..)
@@ -594,6 +596,7 @@ pub(crate) fn is_block_expr(context: &RewriteContext<'_>, expr: &ast::Expr, repr
         | ast::ExprKind::Use(..)
         | ast::ExprKind::Type(..)
         | ast::ExprKind::Yield(..)
+        | ast::ExprKind::Rescope(..)
         | ast::ExprKind::Underscore => false,
     }
 }

@@ -126,7 +126,7 @@ pub unsafe fn init() {
             if !NEED_ALTSTACK.load(Ordering::Relaxed) {
                 // haven't set up our sigaltstack yet
                 NEED_ALTSTACK.store(true, Ordering::Release);
-                let handler = make_handler(true);
+                let handler = install_sigaltstack();
                 MAIN_ALTSTACK.store(handler.data, Ordering::Relaxed);
                 mem::forget(handler);
 
@@ -147,24 +147,31 @@ pub unsafe fn init() {
     }
 }
 
+pub fn make_handler() -> Handler {
+    if cfg!(panic = "immediate-abort") || !NEED_ALTSTACK.load(Ordering::Acquire) {
+        return Handler::null();
+    }
+
+    if let Some(guard_page_range) = current_guard() {
+        set_current_info(guard_page_range);
+    }
+
+    install_sigaltstack()
+}
+
 fn get_stack() -> libc::stack_t {
     // OpenBSD requires this flag for stack mapping
     // otherwise the said mapping will fail as a no-op on most systems
     // and has a different meaning on FreeBSD
-    #[cfg(any(
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "linux",
-        target_os = "dragonfly",
-    ))]
-    let flags = MAP_PRIVATE | MAP_ANON | libc::MAP_STACK;
-    #[cfg(not(any(
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "linux",
-        target_os = "dragonfly",
-    )))]
-    let flags = MAP_PRIVATE | MAP_ANON;
+    let flags = cfg_select! {
+        any(
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "linux",
+            target_os = "dragonfly",
+        ) => MAP_PRIVATE | MAP_ANON | libc::MAP_STACK,
+        _ => MAP_PRIVATE | MAP_ANON,
+    };
 
     let sigstack_size = sigstack_size();
     let page_size = PAGE_SIZE.load(Ordering::Relaxed);
@@ -189,17 +196,7 @@ fn get_stack() -> libc::stack_t {
     libc::stack_t { ss_sp: stackp, ss_flags: 0, ss_size: sigstack_size }
 }
 
-pub fn make_handler(main_thread: bool) -> Handler {
-    if cfg!(panic = "immediate-abort") || !NEED_ALTSTACK.load(Ordering::Acquire) {
-        return Handler::null();
-    }
-
-    if !main_thread {
-        if let Some(guard_page_range) = current_guard() {
-            set_current_info(guard_page_range);
-        }
-    }
-
+fn install_sigaltstack() -> Handler {
     // Load the current alternate signal stack to see if we need to install
     // our own.
     //
@@ -235,6 +232,12 @@ pub fn make_handler(main_thread: bool) -> Handler {
 /// Must only be called with a pointer returned by `make_handler`, and only
 /// once per `Handler`.
 pub unsafe fn drop_handler(data: *mut libc::c_void) {
+    if cfg!(panic = "immediate-abort") || !NEED_ALTSTACK.load(Ordering::Relaxed) {
+        debug_assert!(data.is_null());
+        // Skip the thread-info-store access below.
+        return;
+    }
+
     if !data.is_null() {
         let sigstack_size = sigstack_size();
         let page_size = PAGE_SIZE.load(Ordering::Relaxed);
@@ -266,6 +269,9 @@ pub unsafe fn drop_handler(data: *mut libc::c_void) {
         unsafe { munmap(data.sub(page_size), sigstack_size + page_size) };
     }
 
+    // `make_handler` inserts the current thread's info into the store even if
+    // there is already a signal stack in place, so this cannot be conditional
+    // on `data`.
     delete_current_info();
 }
 
@@ -277,7 +283,13 @@ fn sigstack_size() -> usize {
     // If getauxval couldn't find the entry, it returns 0,
     // so take the higher of the "constant" and auxval.
     // This transparently supports older kernels which don't provide AT_MINSIGSTKSZ
-    libc::SIGSTKSZ.max(dynamic_sigstksz as _)
+    // FIXME: On CPUs with the amx_tile feature, musl requires the minimum stack size
+    // to be larger than AT_MINSIGSTKSZ or the sigaltstack() call just fails, this
+    // seems to be rooted in a misunderstanding between libc and the kernel, and we
+    // should be using sysconf(_SC_MINSIGSTKSZ) but we don't have that constant yet,
+    // for now adding 1024 seems to work:
+    // https://www.openwall.com/lists/musl/2024/08/29/10
+    usize::max(libc::SIGSTKSZ, (dynamic_sigstksz as usize).saturating_add(1024))
 }
 
 /// Not all OS support hardware where this is needed.
@@ -333,6 +345,7 @@ fn get_stack_start() -> Option<*mut libc::c_void> {
 #[cfg(any(
     target_os = "android",
     target_os = "freebsd",
+    target_os = "dragonfly",
     target_os = "netbsd",
     target_os = "hurd",
     target_os = "linux",
@@ -344,7 +357,7 @@ fn get_stack_start() -> Option<*mut libc::c_void> {
 
     let mut ret = None;
     let mut attr: COpaque<libc::pthread_attr_t> = COpaque::uninit();
-    if !cfg!(target_os = "freebsd") {
+    if !cfg!(any(target_os = "freebsd", target_os = "dragonfly")) {
         attr = COpaque::zeroed();
     }
     let attr = pin!(attr);
@@ -354,17 +367,17 @@ fn get_stack_start() -> Option<*mut libc::c_void> {
     // SAFETY:
     // The attributes object has not been initialized yet and will not be
     // moved until destroyed.
-    #[cfg(target_os = "freebsd")]
+    #[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
     assert_eq!(unsafe { libc::pthread_attr_init(attr.get()) }, 0);
     // SAFETY:
     // * calling `pthread_self` is always valid and returns a valid `pthread_t`
     // * `attr` is an initialized attribute object that can be written to.
-    #[cfg(target_os = "freebsd")]
+    #[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
     let e = unsafe { libc::pthread_attr_get_np(libc::pthread_self(), attr.get()) };
     // SAFETY:
     // * calling `pthread_self` is always valid and returns a valid `pthread_t`
     // * `attr` can be written to, and will be initialized by this call.
-    #[cfg(not(target_os = "freebsd"))]
+    #[cfg(not(any(target_os = "freebsd", target_os = "dragonfly")))]
     let e = unsafe { libc::pthread_getattr_np(libc::pthread_self(), attr.get()) };
     if e == 0 {
         let mut stackaddr = crate::ptr::null_mut();
@@ -378,7 +391,7 @@ fn get_stack_start() -> Option<*mut libc::c_void> {
         );
         ret = Some(stackaddr);
     }
-    if e == 0 || cfg!(target_os = "freebsd") {
+    if e == 0 || cfg!(any(target_os = "freebsd", target_os = "dragonfly")) {
         // SAFETY:
         // `attr` was initialized either by `pthread_attr_init` (FreeBSD) or
         // by `pthread_attr_get_np`, and is not used after this point.
@@ -422,7 +435,7 @@ unsafe fn install_main_guard() -> Option<Range<usize>> {
         // The FreeBSD code cannot be checked on non-BSDs.
         #[cfg(target_os = "freebsd")]
         install_main_guard_freebsd(page_size)
-    } else if cfg!(any(target_os = "netbsd", target_os = "openbsd")) {
+    } else if cfg!(any(target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd")) {
         install_main_guard_bsds(page_size)
     } else {
         // SAFETY: guaranteed by caller.
@@ -564,6 +577,7 @@ fn current_guard() -> Option<Range<usize>> {
 #[cfg(any(
     target_os = "android",
     target_os = "freebsd",
+    target_os = "dragonfly",
     target_os = "hurd",
     target_os = "linux",
     target_os = "netbsd",
@@ -576,7 +590,7 @@ fn current_guard() -> Option<Range<usize>> {
     let mut ret = None;
 
     let mut attr: COpaque<libc::pthread_attr_t> = COpaque::uninit();
-    if !cfg!(target_os = "freebsd") {
+    if !cfg!(any(target_os = "freebsd", target_os = "dragonfly")) {
         attr = COpaque::zeroed();
     }
     let attr = pin!(attr);
@@ -586,17 +600,17 @@ fn current_guard() -> Option<Range<usize>> {
     // SAFETY:
     // The attributes object has not been initialized yet and will not be
     // moved until destroyed.
-    #[cfg(target_os = "freebsd")]
+    #[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
     assert_eq!(unsafe { libc::pthread_attr_init(attr.get()) }, 0);
     // SAFETY:
     // * calling `pthread_self` is always valid and returns a valid `pthread_t`
     // * `attr` is an initialized attribute object that can be written to.
-    #[cfg(target_os = "freebsd")]
+    #[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
     let e = unsafe { libc::pthread_attr_get_np(libc::pthread_self(), attr.get()) };
     // SAFETY:
     // * calling `pthread_self` is always valid and returns a valid `pthread_t`
     // * `attr` can be written to, and will be initialized by this call.
-    #[cfg(not(target_os = "freebsd"))]
+    #[cfg(not(any(target_os = "freebsd", target_os = "dragonfly")))]
     let e = unsafe { libc::pthread_getattr_np(libc::pthread_self(), attr.get()) };
     if e == 0 {
         let mut guardsize = 0;
@@ -622,7 +636,12 @@ fn current_guard() -> Option<Range<usize>> {
         assert_eq!(unsafe { libc::pthread_attr_getstack(attr.get(), &mut stackptr, &mut size) }, 0);
 
         let stackaddr = stackptr.addr();
-        ret = if cfg!(any(target_os = "freebsd", target_os = "netbsd", target_os = "hurd")) {
+        ret = if cfg!(any(
+            target_os = "freebsd",
+            target_os = "dragonfly",
+            target_os = "netbsd",
+            target_os = "hurd"
+        )) {
             Some(stackaddr - guardsize..stackaddr)
         } else if cfg!(all(target_os = "linux", target_env = "musl")) {
             Some(stackaddr - guardsize..stackaddr)
@@ -638,7 +657,7 @@ fn current_guard() -> Option<Range<usize>> {
             Some(stackaddr..stackaddr + guardsize)
         };
     }
-    if e == 0 || cfg!(target_os = "freebsd") {
+    if e == 0 || cfg!(any(target_os = "freebsd", target_os = "dragonfly")) {
         // SAFETY:
         // `attr` was initialized either by `pthread_attr_init` (FreeBSD) or
         // by `pthread_attr_get_np`, and is not used after this point.

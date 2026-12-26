@@ -6,7 +6,6 @@
 #![feature(decl_macro)]
 #![feature(default_field_values)]
 #![feature(deref_patterns)]
-#![feature(iter_order_by)]
 #![feature(proc_macro_internals)]
 #![feature(proc_macro_quote)]
 #![feature(try_blocks)]
@@ -40,7 +39,6 @@ mod eii;
 mod env;
 mod format;
 mod format_foreign;
-mod gca;
 mod global_allocator;
 mod iter;
 mod log_syntax;
@@ -87,7 +85,6 @@ pub fn register_builtin_macros(resolver: &mut dyn ResolverExpand) {
         file: source_util::expand_file,
         format_args: format::expand_format_args,
         format_args_nl: format::expand_format_args_nl,
-        gca: gca::expand,
         global_asm: asm::expand_global_asm,
         include: source_util::expand_include,
         include_bytes: source_util::expand_include_bytes,

@@ -12,19 +12,15 @@
     rustc::internal
 )]
 
-// FIXME: switch to something more ergonomic here, once available.
-// (Currently there is no way to opt into sysroot crates without `extern crate`.)
+#[expect(unused_extern_crates, reason = "required to link to rustc crates")]
+extern crate rustc_driver;
+
 extern crate rustc_abi;
 extern crate rustc_ast;
 extern crate rustc_attr_ir;
 extern crate rustc_attr_parsing;
 extern crate rustc_const_eval;
 extern crate rustc_data_structures;
-#[expect(
-    unused_extern_crates,
-    reason = "The `rustc_driver` crate seems to be required in order to use the `rust_ast` crate."
-)]
-extern crate rustc_driver;
 extern crate rustc_errors;
 extern crate rustc_hir;
 extern crate rustc_hir_analysis;
@@ -399,7 +395,7 @@ pub fn ty_is_future<'tcx>(cx: &LateContext<'tcx>, ty: Ty<'tcx>) -> bool {
         return false;
     };
 
-    match *ty.kind() {
+    match ty.kind() {
         rustc_ty::Alias(_, alias) => {
             if let rustc_ty::AliasTy {
                 kind: rustc_ty::Opaque { def_id },
@@ -662,15 +658,14 @@ pub fn is_default_equivalent_call(
             && did == repl_def_id
         {
             return true;
-        } else if block_data.statements.is_empty()
-            && let Some(term) = &block_data.terminator
-        {
+        } else if block_data.statements.is_empty() {
+            let term = &block_data.terminator;
             match &term.kind {
                 TerminatorKind::Call {
                     func: Operand::Constant(c),
                     ..
                 } if let rustc_ty::FnDef(did, _args) = c.ty().kind()
-                    && *did == repl_def_id =>
+                    && did == repl_def_id =>
                 {
                     return true;
                 },
@@ -678,7 +673,7 @@ pub fn is_default_equivalent_call(
                     func: Operand::Constant(c),
                     ..
                 } if let rustc_ty::FnDef(did, _args) = c.ty().kind()
-                    && *did == repl_def_id =>
+                    && did == repl_def_id =>
                 {
                     return true;
                 },
@@ -748,12 +743,50 @@ fn is_default_equivalent_from(cx: &LateContext<'_>, from_func: &Expr<'_>, arg: &
     false
 }
 
+fn is_track_caller(cx: &LateContext<'_>, def_id: DefId) -> bool {
+    if find_attr!(cx.tcx, def_id, TrackCaller(..)) {
+        return true;
+    }
+
+    // Trait method implementations also inherit `#[track_caller]` from the trait item.
+    cx.tcx
+        .opt_associated_item(def_id)
+        .and_then(|item| item.trait_item_def_id())
+        .is_some_and(|trait_item| find_attr!(cx.tcx, trait_item, TrackCaller(..)))
+}
+
+/// Returns whether moving `expr` into a closure would change the caller location
+/// propagated to a `#[track_caller]` function.
+///
+/// For example, wrapping the call to `bar` in a closure would make `bar` observe
+/// the closure's call site instead of the caller of `foo`:
+///
+/// ```
+/// #[track_caller]
+/// fn foo() {
+///     bar();
+/// }
+///
+/// #[track_caller]
+/// fn bar() {
+///     let _ = std::panic::Location::caller();
+/// }
+/// ```
+fn would_change_caller_location(cx: &LateContext<'_>, expr: &Expr<'_>) -> bool {
+    let Some(callee) = fn_def_id(cx, expr) else {
+        return false;
+    };
+    let enclosing_body = cx.tcx.hir_enclosing_body_owner(expr.hir_id);
+    is_track_caller(cx, enclosing_body.to_def_id()) && is_track_caller(cx, callee)
+}
+
 /// Checks if the top level expression can be moved into a closure as is.
 /// Currently checks for:
 /// * Break/Continue outside the given loop HIR ids.
 /// * Yield/Return statements.
 /// * Inline assembly.
 /// * Usages of a field of a local where the type of the local can be partially moved.
+/// * Calls which would stop propagation from an enclosing `#[track_caller]` function.
 ///
 /// For example, given the following function:
 ///
@@ -785,6 +818,10 @@ pub fn can_move_expr_to_closure_no_visit<'tcx>(
     loop_ids: &[HirId],
     ignore_locals: &HirIdSet,
 ) -> bool {
+    if would_change_caller_location(cx, expr) {
+        return false;
+    }
+
     match expr.kind {
         ExprKind::Break(Destination { target_id: Ok(id), .. }, _)
         | ExprKind::Continue(Destination { target_id: Ok(id), .. })
@@ -896,7 +933,7 @@ pub fn capture_local_usage(cx: &LateContext<'_>, e: &Expr<'_>) -> CaptureKind {
             .get(child_id)
             .map_or(&[][..], |x| &**x)
             && let rustc_ty::RawPtr(_, mutability) | rustc_ty::Ref(_, _, mutability) =
-                *adjust.last().map_or(target, |a| a.target).kind()
+                adjust.last().map_or(target, |a| a.target).kind()
         {
             return CaptureKind::Ref(mutability);
         }
@@ -2158,10 +2195,10 @@ pub fn is_slice_of_primitives(cx: &LateContext<'_>, expr: &Expr<'_>) -> Option<S
     let expr_type = cx.typeck_results().expr_ty_adjusted(expr);
     let expr_kind = expr_type.kind();
     let is_primitive = match expr_kind {
-        rustc_ty::Slice(element_type) => is_recursively_primitive_type(*element_type),
-        rustc_ty::Ref(_, inner_ty, _) if matches!(inner_ty.kind(), &rustc_ty::Slice(_)) => {
+        rustc_ty::Slice(element_type) => is_recursively_primitive_type(element_type),
+        rustc_ty::Ref(_, inner_ty, _) if matches!(inner_ty.kind(), rustc_ty::Slice(_)) => {
             if let rustc_ty::Slice(element_type) = inner_ty.kind() {
-                is_recursively_primitive_type(*element_type)
+                is_recursively_primitive_type(element_type)
             } else {
                 unreachable!()
             }
@@ -2809,8 +2846,6 @@ pub fn expr_use_sites<'tcx>(
                 | Node::TyPat(_)
                 | Node::NestedUseTree(_)
                 | Node::WherePredicate(_)
-                | Node::TestBinderForall(_)
-                | Node::TestBinderExists(_)
                 | Node::TestBinderBoundTypeConstraint(_) => {
                     // This shouldn't be possible to hit; the inner iterator should have
                     // been moved to the end before we hit any of these nodes.
@@ -3518,7 +3553,7 @@ pub fn expr_requires_coercion<'tcx>(cx: &LateContext<'tcx>, expr: &Expr<'tcx>) -
                 v_def
                     .fields
                     .iter()
-                    .any(|field| field.ty(cx.tcx, *generic_args).has_type_flags(TypeFlags::HAS_TY_PARAM))
+                    .any(|field| field.ty(cx.tcx, generic_args).has_type_flags(TypeFlags::HAS_TY_PARAM))
             } else {
                 false
             }

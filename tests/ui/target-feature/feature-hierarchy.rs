@@ -1,5 +1,6 @@
 //@ revisions: aarch64-neon aarch64-sve2
 //@ revisions: hexagon-v60 hexagon-v68 hexagon-hvxv66
+//@ compile-flags: -Zunstable-target-features
 //@ [aarch64-neon] compile-flags: -Ctarget-feature=+neon --target=aarch64-unknown-linux-gnu
 //@ [aarch64-neon] needs-llvm-components: aarch64
 //@ [aarch64-sve2] compile-flags: -Ctarget-feature=-neon,+sve2 --target=aarch64-unknown-linux-gnu
@@ -93,3 +94,7 @@ fn check_hvxv66_implies_hvx_and_zreg() {
     assert!(cfg!(target_feature = "zreg"));
     assert!(cfg!(not(target_feature = "hvxv67")));
 }
+
+//@ reference: attributes.codegen.target_feature.aarch64
+//@ reference: cfg.option-key-uniqueness
+//@ reference: cfg.target_feature.def

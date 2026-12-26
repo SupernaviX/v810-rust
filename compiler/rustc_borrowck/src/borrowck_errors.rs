@@ -220,7 +220,7 @@ impl<'diag, 'tcx> crate::MirBorrowckCtxt<'_, 'diag, 'tcx> {
             err.span_label(
                 span,
                 format!(
-                    "{kind_new} borrow of {msg_new} -- which overlaps with {msg_old} -- occurs here",
+                    "{kind_new} borrow of {msg_new}, which overlaps with {msg_old}, occurs here",
                 ),
             );
             err.span_label(old_span, format!("{} borrow occurs here{}", kind_old, via(msg_old)));
@@ -287,8 +287,8 @@ impl<'diag, 'tcx> crate::MirBorrowckCtxt<'_, 'diag, 'tcx> {
         is_index: Option<bool>,
     ) -> Diag<'diag> {
         let type_name = match (ty.kind(), is_index) {
-            (&ty::Array(_, _), Some(true)) | (&ty::Array(_, _), None) => "array",
-            (&ty::Slice(_), _) => "slice",
+            (ty::Array(_, _), Some(true)) | (ty::Array(_, _), None) => "array",
+            (ty::Slice(_), _) => "slice",
             _ => span_bug!(move_from_span, "this path should not cause illegal move"),
         };
         struct_span_code_err!(

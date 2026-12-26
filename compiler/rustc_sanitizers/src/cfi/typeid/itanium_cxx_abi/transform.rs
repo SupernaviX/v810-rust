@@ -68,7 +68,7 @@ impl<'tcx> TypeFolder<TyCtxt<'tcx>> for TransformTy<'tcx> {
 
             // Don't transform the type of the array length and keep it as `usize`.
             // This is required for `try_to_target_usize` to work correctly.
-            &ty::Array(inner, len) => {
+            ty::Array(inner, len) => {
                 let inner = self.fold_ty(inner);
                 Ty::new_array_with_const_len(self.tcx, inner, len)
             }
@@ -137,7 +137,7 @@ impl<'tcx> TypeFolder<TyCtxt<'tcx>> for TransformTy<'tcx> {
             ty::Adt(..) if t.is_c_void(self.tcx) => self.tcx.types.unit,
 
             ty::Adt(adt_def, args) => {
-                if adt_def.repr().transparent() && adt_def.is_struct() && !self.parents.contains(&t)
+                if adt_def.repr().transparent() && !adt_def.is_enum() && !self.parents.contains(&t)
                 {
                     // Don't transform repr(transparent) types with an user-defined CFI encoding to
                     // preserve the user-defined CFI encoding.
@@ -145,7 +145,8 @@ impl<'tcx> TypeFolder<TyCtxt<'tcx>> for TransformTy<'tcx> {
                         return t;
                     }
                     let variant = adt_def.non_enum_variant();
-                    let typing_env = ty::TypingEnv::post_analysis(self.tcx, variant.def_id);
+                    let typing_env =
+                        ty::TypingEnv::post_analysis_no_rigid_aliases(self.tcx, variant.def_id);
                     let field = variant.fields.iter().find(|field| {
                         let ty = self.tcx.type_of(field.did).instantiate_identity().skip_norm_wip();
                         let is_zst = self
@@ -157,7 +158,7 @@ impl<'tcx> TypeFolder<TyCtxt<'tcx>> for TransformTy<'tcx> {
                     if let Some(field) = field {
                         let ty0 = self.tcx.normalize_erasing_regions(
                             ty::TypingEnv::fully_monomorphized(),
-                            field.ty(self.tcx, *args),
+                            field.ty(self.tcx, args),
                         );
                         // Generalize any repr(transparent) user-defined type that is either a
                         // pointer or reference, and either references itself or any other type that
@@ -212,7 +213,7 @@ impl<'tcx> TypeFolder<TyCtxt<'tcx>> for TransformTy<'tcx> {
 
             ty::FnPtr(..) => {
                 if self.options.contains(TransformTyOptions::GENERALIZE_POINTERS) {
-                    Ty::new_imm_ptr(self.tcx, self.tcx.types.unit)
+                    Ty::new_mut_ptr(self.tcx, self.tcx.types.unit)
                 } else {
                     t.super_fold_with(self)
                 }
@@ -256,6 +257,7 @@ fn trait_object_ty<'tcx>(tcx: TyCtxt<'tcx>, poly_trait_ref: ty::PolyTraitRef<'tc
         ty::ExistentialPredicate::Trait(ty::ExistentialTraitRef::erase_self_ty(tcx, trait_ref))
     });
     let mut assoc_predicates: Vec<_> = traits::supertraits(tcx, poly_trait_ref)
+        .map(Unnormalized::skip_norm_wip)
         .flat_map(|super_poly_trait_ref| {
             tcx.associated_items(super_poly_trait_ref.def_id())
                 .in_definition_order()
@@ -466,8 +468,19 @@ fn transform_impl_method<'tcx>(
         tcx.impl_trait_ref(impl_id),
     );
     let self_ty = trait_object_ty(tcx, ty::Binder::dummy(trait_ref));
-    instance.def = ty::InstanceKind::Virtual(method_id, 0);
     let abstract_args = tcx.mk_args_trait(self_ty, trait_ref.args.into_iter().skip(1));
+    if tcx.instantiate_and_check_impossible_clauses((trait_ref.def_id, abstract_args)) {
+        // Skip rewriting the instance if the trait object's clauses cannot be satisfied. Otherwise,
+        // if we attempt to normalize `<dyn Trait<Assoc = V>>::Assoc`, the new solver will ICE after
+        // failing to check the clauses.
+        //
+        // In cases of ambiguity we continue to transform the instance. Because
+        // `#![recursion_limit]` affects ambiguity and varies by crate, we can otherwise end up in a
+        // situation where the callee crate skips transform due to a low recursion limit, but a
+        // caller crate does not. This would lead to a crash at runtime.
+        return None;
+    }
+    instance.def = ty::InstanceKind::Virtual(method_id, 0);
     instance.args = instance.args.rebase_onto(tcx, impl_id, abstract_args);
     Some(instance)
 }
@@ -570,7 +583,9 @@ pub(crate) fn transform_instance<'tcx>(
         // VTableShims (i.e., shims for trait methods that receive an unsizeable `self: Self`):
         // have their type ids adjusted to the type id expected in the call sites for the entry in
         // the vtable (see transform_vtable_shim).
-        ty::InstanceKind::Shim(ty::ShimKind::VTable(..)) => transform_vtable_shim(tcx, instance),
+        ty::InstanceKind::Shim(ty::ShimKind::VTable(..)) => {
+            transform_vtable_shim(tcx, instance).unwrap_or(instance)
+        }
 
         // ReifyShims (i.e., fn pointers created for methods that can not be directly reified,
         // such as virtual methods and methods with #[track_caller]):
@@ -660,13 +675,17 @@ pub(crate) fn transform_instance<'tcx>(
         // (i.e., type ids are encoded for them as is).
         ty::InstanceKind::Shim(ty::ShimKind::Clone(..)) => instance,
 
-        // FnAddrAsPtrShims and FnPtrFromPtrShims (i.e., compiler-generated `<T as FnPtr>::as_ptr`
-        // and `<T as FnPtr>::from_ptr` implementations): the FnPtr trait is not dyn compatible, so
-        // they can not be called through a vtable and are not transformed (i.e., type ids are
-        // encoded for them as is).
-        ty::InstanceKind::Shim(ty::ShimKind::FnAddrAsPtr(..) | ty::ShimKind::FnPtrFromPtr(..)) => {
-            instance
-        }
+        // FnAddrAsPtrShims, FnPtrFromPtrShims, FnStaticInstanceShims and FnStaticAsPtrShims
+        // (i.e., compiler-generated `<T as FnAddr>::as_ptr`, `<T as FnPtr>::from_ptr`,
+        // `<T as FnStatic>::INSTANCE` and `<T as FnStatic>::as_fn` implementations): the traits are
+        // not dyn compatible, so they can not be called through a vtable and are not transformed
+        // (i.e., type ids are encoded for them as is).
+        ty::InstanceKind::Shim(
+            ty::ShimKind::FnAddrAsPtr(..)
+            | ty::ShimKind::FnPtrFromPtr(..)
+            | ty::ShimKind::FnStaticInstance(..)
+            | ty::ShimKind::FnStaticAsPtr(..),
+        ) => instance,
 
         // AsyncDropGlueCtorShims (i.e., `core::future::async_drop::async_drop_in_place::<'_,
         // T>`, the constructors of the async drop glue coroutines): do not implement any trait
@@ -729,8 +748,11 @@ fn transform_provided_method<'tcx>(
         Unnormalized::new_wip(TraitRef::from_assoc(tcx, trait_id, instance.args)),
     );
     let self_ty = trait_object_ty(tcx, ty::Binder::dummy(trait_ref));
-    instance.def = ty::InstanceKind::Virtual(method_id, 0);
     let abstract_args = tcx.mk_args_trait(self_ty, trait_ref.args.into_iter().skip(1));
+    if tcx.instantiate_and_check_impossible_clauses((trait_ref.def_id, abstract_args)) {
+        return None;
+    }
+    instance.def = ty::InstanceKind::Virtual(method_id, 0);
     instance.args = instance.args.rebase_onto(tcx, trait_id, abstract_args);
     Some(instance)
 }
@@ -759,9 +781,9 @@ fn transform_provided_method<'tcx>(
 fn transform_virtual_call<'tcx>(tcx: TyCtxt<'tcx>, mut instance: Instance<'tcx>) -> Instance<'tcx> {
     // Virtual method calls are either drop glue calls (handled above) or calls to trait methods,
     // so they always have a defining trait.
-    let trait_id = tcx.trait_of_assoc(instance.def_id()).unwrap_or_else(|| {
+    let Some(trait_id) = tcx.trait_of_assoc(instance.def_id()) else {
         bug!("transform_virtual_call: couldn't get defining trait of `{:?}`", instance.def_id())
-    });
+    };
     let trait_ref = ty::TraitRef::from_assoc(tcx, trait_id, instance.args);
     let self_ty = trait_object_ty(tcx, ty::Binder::dummy(trait_ref));
     instance.args = tcx.mk_args_trait(self_ty, instance.args.into_iter().skip(1));
@@ -771,7 +793,8 @@ fn transform_virtual_call<'tcx>(tcx: TyCtxt<'tcx>, mut instance: Instance<'tcx>)
 /// Adjusts the type ids of VTableShims to the type id expected in the call sites for the entry in
 /// the vtable by transforming self into a trait object of the trait that defines the method, to
 /// match the type erasure performed during code generation at call sites (see
-/// transform_virtual_call).
+/// transform_virtual_call). Returns None if the trait object type of the vtable is never
+/// callable.
 ///
 /// E.g.:
 ///
@@ -781,14 +804,21 @@ fn transform_virtual_call<'tcx>(tcx: TyCtxt<'tcx>, mut instance: Instance<'tcx>)
 /// // <dyn FnOnce() as FnOnce()>::call_once receives an unsizeable `self: Self`, so the
 /// // VTableShim for it in the vtable is transformed into <dyn FnOnce() as FnOnce()>::call_once.
 /// ```
-fn transform_vtable_shim<'tcx>(tcx: TyCtxt<'tcx>, mut instance: Instance<'tcx>) -> Instance<'tcx> {
-    // VTableShims are only created for trait methods (see Instance::expect_resolve_for_vtable),
+fn transform_vtable_shim<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    mut instance: Instance<'tcx>,
+) -> Option<Instance<'tcx>> {
+    // VTableShims are only created for trait methods (see Instance::resolve_for_vtable),
     // so they always have a defining trait.
     let trait_id = tcx.trait_of_assoc(instance.def_id()).unwrap_or_else(|| {
         bug!("transform_vtable_shim: couldn't get defining trait of `{:?}`", instance.def_id())
     });
     let trait_ref = ty::TraitRef::new_from_args(tcx, trait_id, instance.args);
     let self_ty = trait_object_ty(tcx, ty::Binder::dummy(trait_ref));
-    instance.args = tcx.mk_args_trait(self_ty, trait_ref.args.into_iter().skip(1));
-    instance
+    let abstract_args = tcx.mk_args_trait(self_ty, trait_ref.args.into_iter().skip(1));
+    if tcx.instantiate_and_check_impossible_clauses((trait_ref.def_id, abstract_args)) {
+        return None;
+    }
+    instance.args = abstract_args;
+    Some(instance)
 }

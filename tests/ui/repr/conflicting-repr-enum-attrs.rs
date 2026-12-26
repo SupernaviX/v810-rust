@@ -3,14 +3,12 @@
 //! when there are multiple repr attributes.
 
 #[repr(C, u8)] //~ ERROR conflicting representation hints
-//~^ WARN this was previously accepted
 enum Foo {
     A,
     B,
 }
 
 #[repr(C)] //~ ERROR conflicting representation hints
-//~^ WARN this was previously accepted
 #[repr(u8)]
 enum Bar {
     A,
@@ -18,3 +16,5 @@ enum Bar {
 }
 
 fn main() {}
+
+//@ reference: layout.repr.primitive-c

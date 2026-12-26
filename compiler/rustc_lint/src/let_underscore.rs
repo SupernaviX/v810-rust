@@ -51,7 +51,7 @@ declare_lint! {
     /// intent.
     pub LET_UNDERSCORE_DROP,
     Allow,
-    "non-binding let on a type that has a destructor"
+    "non-binding let on a type that has a destructor",
 }
 
 declare_lint! {
@@ -92,7 +92,7 @@ declare_lint! {
     /// intent.
     pub LET_UNDERSCORE_LOCK,
     Deny,
-    "non-binding let on a synchronization lock"
+    "non-binding let on a synchronization lock",
 }
 
 declare_lint! {
@@ -128,7 +128,7 @@ declare_lint! {
     /// intent.
     pub LET_UNDERSCORE_DROP_GUARD,
     Deny,
-    "non-binding let on a `DropGuard`"
+    "non-binding let on a `DropGuard`",
 }
 
 declare_lint_pass!(LetUnderscore => [LET_UNDERSCORE_DROP, LET_UNDERSCORE_LOCK, LET_UNDERSCORE_DROP_GUARD]);
@@ -182,13 +182,13 @@ impl<'tcx> LateLintPass<'tcx> for LetUnderscore {
             };
             let is_drop_guard = matches!(ty.kind(), ty::Adt(adt, _) if cx.tcx.is_diagnostic_item(sym::DropGuard, adt.did()));
 
-            let can_use_init = is_top_level.then_some(local.init).flatten();
+            let can_use_init = is_top_level.then_some(local.init).flatten().and_then(|init| init.span.find_ancestor_inside(local.span));
 
             let sub = NonBindingLetSub {
                 suggestion: pat.span,
                 // We can't suggest `drop()` when we're on the top level.
                 drop_fn_start_end: can_use_init
-                    .map(|init| (local.span.until(init.span), init.span.shrink_to_hi())),
+                    .map(|init_span| (local.span.until(init_span), init_span.shrink_to_hi())),
                 is_assign_desugar: matches!(local.source, rustc_hir::LocalSource::AssignDesugar),
             };
             if is_sync_lock {

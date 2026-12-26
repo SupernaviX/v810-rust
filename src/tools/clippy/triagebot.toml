@@ -24,13 +24,13 @@ cc = ["@notriddle"]
 
 # Have rustbot inform users about the *No Merge Policy*
 [no-merges]
-exclude_titles = ["Rustup"] # exclude syncs from rust-lang/rust
+exclude_titles = ["Rustc pull update"] # exclude syncs from rust-lang/rust
 labels = ["has-merge-commits", "S-waiting-on-author"]
 
 [large-pull-requests]
 threshold = 500 # Pull requests over 500 changed lines should really be split up.
 exclude-files = ["tests"] # We don't want to penalize adding tests
-exclude-titles = ["Rustup"] # These are usually subtree syncs
+exclude-titles = ["Rustc pull update"] # These are usually subtree syncs
 
 [review-requested]
 # Those labels are removed when PR author requests a review from an assignee
@@ -70,6 +70,15 @@ threshold = 20
 [merge]
 type = "merge-queue"
 
+[autocomment.llm-good-first-issue]
+comment = """
+This issue is marked as 'good first issue', so no AI assistance will be permitted when resolving it. This is to allow human contributors to learn without competing with machines.
+If you'd like further assistance, you are welcome to join [our Zulip](https://rust-lang.zulipchat.com/#narrow/channel/257328-t-clippy) or to [stop by our office hours](https://rust-lang.zulipchat.com/#narrow/channel/257328-t-clippy/topic/Office.20Hours.3F/with/621742403)!
+
+[Consult the LLM usage policy for more information](https://doc.rust-lang.org/stable/clippy/development/llm_usage.html).
+"""
+trigger_labels = ["good first issue"]
+
 [notify-zulip."lint-nominated"]
 zulip_stream = 577190 # #t-clippy/fcp
 topic = "FCP rust-clippy#{number}: {title}"
@@ -78,6 +87,7 @@ This lint has been nominated for inclusion.
 
 [A FCP topic has been created on Zulip]({zulip_topic_url}).
 """
+github_body_link_text = "There's an FCP associated with this pull request."
 # Zulip polls may not be preceded by any other text and pings & short links inside
 # the title of a poll don't get recognized. Therefore we need to send two messages.
 message_on_add = [
@@ -98,28 +108,13 @@ message_on_reopen = "PR rust-clippy#{number} has been reopened."
 
 [assign]
 contributing_url = "https://github.com/rust-lang/rust-clippy/blob/HEAD/CONTRIBUTING.md"
-users_on_vacation = [
-    "matthiaskrgr",
-    "Alexendoo",
-    "y21",
-    "ada4a",
-]
+users_on_vacation = []
 
 [assign.owners]
 "/.github" = ["@flip1995"]
 "/triagebot.toml" = ["@flip1995"]
 "/book" = ["@ada4a", "@samueltardieu"]
-"*" = [
-    "@Manishearth",
-    "@llogiq",
-    "@Alexendoo",
-    "@dswij",
-    "@Jarcho",
-    "@y21",
-    "@samueltardieu",
-    "@ada4a",
-    "@blyxyas",
-]
+"*" = ["clippy"]
 
 # Require community reviews before automatic assignment
 # Documentation at: https://forge.rust-lang.org/triagebot/pr-assignment.html#community-reviews

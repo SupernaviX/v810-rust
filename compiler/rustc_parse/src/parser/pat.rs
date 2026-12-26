@@ -1,9 +1,9 @@
 use std::ops::Bound;
 
 use rustc_ast::mut_visit::{self, MutVisitor};
+use rustc_ast::parser::ExprPrecedence;
 use rustc_ast::token::NtPatKind::*;
 use rustc_ast::token::{self, IdentKind, MetaVarKind, Token};
-use rustc_ast::util::parser::ExprPrecedence;
 use rustc_ast::visit::{self, Visitor};
 use rustc_ast::{
     self as ast, Arm, AttrVec, BindingMode, ByRef, Expr, ExprKind, Guard, LocalKind, MacCall,
@@ -12,7 +12,7 @@ use rustc_ast::{
 };
 use rustc_ast_pretty::pprust;
 use rustc_errors::{Applicability, Diag, DiagArgValue, PResult, StashKey};
-use rustc_span::{BytePos, ErrorGuaranteed, Ident, Span, Spanned, kw, respan, sym};
+use rustc_span::{BytePos, ErrorGuaranteed, Ident, ParentlessSpan, Span, Spanned, kw, respan, sym};
 use thin_vec::{ThinVec, thin_vec};
 
 use super::{ForceCollect, Parser, PathStyle, Restrictions, Trailing, UsePreAttrPos};
@@ -119,8 +119,7 @@ impl<'a> Parser<'a> {
                 Box::new(Guard { cond: *cond, span_with_leading_if: leading_if_span.to(cond_span) })
             };
 
-            // Feature-gate guard patterns
-            self.psess.gated_spans.gate(sym::guard_patterns, guard.span());
+            self.psess.gated_spans.gate(sym::guard_patterns, guard.span_with_leading_if);
             let span = pat.span.to(guard.span());
             Ok(self.mk_pat(span, PatKind::Guard(Box::new(pat), guard)))
         } else {
@@ -1270,7 +1269,7 @@ impl<'a> Parser<'a> {
         }
 
         if matches!(pat.kind, PatKind::Ident(BindingMode(ByRef::Yes(..), Mutability::Mut), ..)) {
-            self.psess.gated_spans.gate(sym::mut_ref, pat.span);
+            self.psess.gated_spans.gate(sym::mut_ref, mut_span.to(pat.span));
         }
         Ok(pat.kind)
     }
@@ -1342,9 +1341,11 @@ impl<'a> Parser<'a> {
         let mut err = self.dcx().struct_span_err(self.token.span, msg);
         err.span_label(self.token.span, format!("expected {expected}"));
 
-        let sp = self.psess.source_map().start_point(self.token.span);
-        if let Some(sp) = self.psess.complete_stmt_exprs_before_bin_op_lookalike.borrow().get(&sp) {
-            err.subdiagnostic(ExprParenthesesNeeded::surrounding(*sp));
+        let sp = ParentlessSpan::new(self.psess.source_map().start_point(self.token.span));
+        if let Some((sp, op)) =
+            self.psess.complete_stmt_exprs_before_bin_op_lookalike.borrow().get(&sp)
+        {
+            err.subdiagnostic(ExprParenthesesNeeded::surrounding(*sp, op.article(), op.name()));
         }
 
         Err(err)
@@ -1741,7 +1742,7 @@ impl<'a> Parser<'a> {
                 if self.token == token::CloseBrace {
                     // If the struct looks otherwise well formed, recover and continue.
                     if let Some(sp) = comma_sp {
-                        err.span_suggestion_short(
+                        err.span_suggestion_label(
                             sp,
                             "remove this comma",
                             "",

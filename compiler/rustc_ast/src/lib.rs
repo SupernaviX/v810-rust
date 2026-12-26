@@ -10,26 +10,23 @@
 #![feature(deref_patterns)]
 #![feature(iter_order_by)]
 #![feature(macro_metavar_expr)]
+#![feature(register_tool)]
 #![recursion_limit = "256"]
+#![register_tool(lint)]
 // tidy-alphabetical-end
-
-pub mod util {
-    pub mod case;
-    pub mod classify;
-    pub mod comments;
-    pub mod literal;
-    pub mod parser;
-    pub mod unicode;
-}
 
 pub mod ast;
 pub mod ast_traits;
 pub mod attr;
+pub mod classify;
+pub mod comments;
 pub mod entry;
 pub mod expand;
 pub mod format;
+pub mod literal;
 pub mod mut_visit;
 pub mod node_id;
+pub mod parser;
 pub mod token;
 pub mod tokenstream;
 pub mod visit;

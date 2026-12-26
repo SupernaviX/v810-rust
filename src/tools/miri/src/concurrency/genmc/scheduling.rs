@@ -1,7 +1,7 @@
 use genmc_sys::{ActionKind, ExecutionStatus};
 use rustc_data_structures::either::Either;
 use rustc_middle::mir::TerminatorKind;
-use rustc_middle::ty::{self, Ty};
+use rustc_middle::ty::{self, Intrinsic, Ty};
 
 use super::GenmcCtx;
 use crate::{
@@ -49,7 +49,7 @@ fn get_next_instruction_kind<'tcx>(
         // Statements can't be atomic.
         return interp_ok(NonAtomic);
     }
-    match &basic_block.terminator().kind {
+    match &basic_block.terminator.kind {
         // All atomics are modeled as function calls to intrinsic functions.
         // The one exception is thread joining, but those are also calls.
         TerminatorKind::Call { func, .. } | TerminatorKind::TailCall { func, .. } =>
@@ -64,9 +64,8 @@ fn get_function_kind<'tcx>(
     func_ty: Ty<'tcx>,
 ) -> InterpResult<'tcx, NextInstrKind> {
     use NextInstrKind::*;
-    let callee_def_id = match func_ty.kind() {
-        ty::FnDef(def_id, _args) => *def_id,
-        _ => return interp_ok(MaybeAtomic(ActionKind::Load)), // we don't know the callee, might be pthread_join
+    let ty::FnDef(callee_def_id, _) = func_ty.kind() else {
+        return interp_ok(MaybeAtomic(ActionKind::Load)); // we don't know the callee, might be pthread_join
     };
     let Some(intrinsic_def) = ecx.tcx.intrinsic(callee_def_id) else {
         if ecx.tcx.is_foreign_item(callee_def_id) {
@@ -87,8 +86,8 @@ fn get_function_kind<'tcx>(
         // The next step is a call to a regular Rust function.
         return interp_ok(NonAtomic);
     };
-    let intrinsic_name = intrinsic_def.name.as_str();
-    let Some(suffix) = intrinsic_name.strip_prefix("atomic_") else {
+    let name = if let Intrinsic::Rustc(name) = intrinsic_def.name { Some(name) } else { None };
+    let Some(suffix) = name.as_ref().and_then(|name| name.as_str().strip_prefix("atomic_")) else {
         return interp_ok(NonAtomic); // Non-atomic intrinsic, so guaranteed not an atomic load
     };
     // `atomic_store`, `atomic_fence` and `atomic_singlethreadfence` are not considered loads.

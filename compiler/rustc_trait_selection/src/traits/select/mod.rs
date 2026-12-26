@@ -814,10 +814,11 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
                         {
                             if let Ok(InferOk { obligations, value: () }) = self
                                 .infcx
-                                .at(&obligation.cause, obligation.param_env)
                                 // Can define opaque types as this is only reachable with
                                 // `generic_const_exprs`
-                                .eq(
+                                .eq_raw(
+                                    &obligation.cause,
+                                    obligation.param_env,
                                     DefineOpaqueTypes::Yes,
                                     ty::AliasTerm::from(a),
                                     ty::AliasTerm::from(b),
@@ -831,10 +832,15 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
                         (_, _) => {
                             if let Ok(InferOk { obligations, value: () }) = self
                                 .infcx
-                                .at(&obligation.cause, obligation.param_env)
                                 // Can define opaque types as this is only reachable with
                                 // `generic_const_exprs`
-                                .eq(DefineOpaqueTypes::Yes, c1, c2)
+                                .eq_raw(
+                                    &obligation.cause,
+                                    obligation.param_env,
+                                    DefineOpaqueTypes::Yes,
+                                    c1,
+                                    c2,
+                                )
                             {
                                 return self
                                     .evaluate_predicates_recursively(previous_stack, obligations);
@@ -858,7 +864,9 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
 
                 match (evaluate(c1), evaluate(c2)) {
                     (Ok(c1), Ok(c2)) => {
-                        match self.infcx.at(&obligation.cause, obligation.param_env).eq(
+                        match self.infcx.eq_raw(
+                            &obligation.cause,
+                            obligation.param_env,
                             // Can define opaque types as this is only reachable with
                             // `generic_const_exprs`
                             DefineOpaqueTypes::Yes,
@@ -887,8 +895,8 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
                     }
                 }
             }
-            ty::PredicateKind::NormalizesTo(..) => {
-                bug!("NormalizesTo is only used by the new solver")
+            ty::PredicateKind::SelectAssocCandidate(..) => {
+                bug!("SelectAssocCandidate is only used by the new solver")
             }
             ty::PredicateKind::Ambiguous => Ok(EvaluatedToAmbig),
             ty::PredicateKind::Clause(ty::ClauseKind::ConstArgHasType(ct, ty)) => {
@@ -913,7 +921,9 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
                     }
                 };
 
-                match self.infcx.at(&obligation.cause, obligation.param_env).eq(
+                match self.infcx.eq_raw(
+                    &obligation.cause,
+                    obligation.param_env,
                     // Only really exercised by generic_const_exprs
                     DefineOpaqueTypes::Yes,
                     ct_ty,
@@ -924,6 +934,7 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
                     Err(_) => Ok(EvaluatedToErr),
                 }
             }
+            ty::PredicateKind::Clause(ty::ClauseKind::CompressedTrait(_)) => unreachable!(),
         }
     }
 
@@ -934,7 +945,6 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
         mut obligation: PolyTraitObligation<'tcx>,
     ) -> Result<EvaluationResult, OverflowError> {
         debug_assert!(!self.typing_mode().is_coherence(), "old solver coherence");
-
         if obligation.is_global()
             && obligation
                 .param_env
@@ -1528,7 +1538,7 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
         let mut alias_bound_kind = AliasBoundKind::SelfBounds;
 
         loop {
-            let (alias_ty, def_id) = match *self_ty.kind() {
+            let (alias_ty, def_id) = match self_ty.kind() {
                 ty::Alias(
                     _,
                     alias_ty @ ty::AliasTy {
@@ -1575,7 +1585,7 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
         &mut self,
         obligation: &PolyTraitObligation<'tcx>,
         placeholder_trait_ref: ty::TraitRef<'tcx>,
-        trait_bound: ty::PolyTraitRef<'tcx>,
+        trait_bound: ty::Unnormalized<'tcx, ty::PolyTraitRef<'tcx>>,
     ) -> Result<Option<ty::TraitRef<'tcx>>, ()> {
         debug_assert!(!placeholder_trait_ref.has_escaping_bound_vars());
         if placeholder_trait_ref.def_id != trait_bound.def_id() {
@@ -1589,21 +1599,28 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
             return Err(());
         }
 
-        let trait_bound = self.infcx.instantiate_binder_with_fresh_vars(
-            obligation.cause.span,
-            HigherRankedType,
-            trait_bound,
-        );
+        let unnormalized_trait_bound = trait_bound.map(|bound| {
+            self.infcx.instantiate_binder_with_fresh_vars(
+                obligation.cause.span,
+                HigherRankedType,
+                bound,
+            )
+        });
         let Normalized { value: trait_bound, obligations: _ } = normalize_with_depth(
             self,
             obligation.param_env,
             obligation.cause.clone(),
             obligation.recursion_depth + 1,
-            ty::Unnormalized::new_wip(trait_bound),
+            unnormalized_trait_bound,
         );
         self.infcx
-            .at(&obligation.cause, obligation.param_env)
-            .eq(DefineOpaqueTypes::No, placeholder_trait_ref, trait_bound)
+            .eq_raw(
+                &obligation.cause,
+                obligation.param_env,
+                DefineOpaqueTypes::No,
+                placeholder_trait_ref,
+                trait_bound,
+            )
             .map(|InferOk { obligations: _, value: () }| {
                 // This method is called within a probe, so we can't have
                 // inference variables and placeholders escape.
@@ -1664,8 +1681,13 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
 
         let is_match = self
             .infcx
-            .at(&obligation.cause, obligation.param_env)
-            .eq(DefineOpaqueTypes::No, obligation.predicate, infer_projection)
+            .eq_raw(
+                &obligation.cause,
+                obligation.param_env,
+                DefineOpaqueTypes::No,
+                obligation.predicate,
+                infer_projection,
+            )
             .is_ok_and(|InferOk { obligations, value: () }| {
                 self.evaluate_predicates_recursively(
                     TraitObligationStackList::empty(&ProvisionalEvaluationCache::default()),
@@ -2061,7 +2083,7 @@ impl<'tcx> SelectionContext<'_, 'tcx> {
                 ty::Binder::dummy(tys.last().map_or_else(Vec::new, |&last| vec![last]))
             }
 
-            ty::Pat(ty, _) => ty::Binder::dummy(vec![*ty]),
+            ty::Pat(ty, _) => ty::Binder::dummy(vec![ty]),
 
             ty::Adt(def, args) => {
                 if let Some(crit) = def.sizedness_constraint(self.tcx(), sizedness) {
@@ -2087,7 +2109,7 @@ impl<'tcx> SelectionContext<'_, 'tcx> {
     }
 
     fn copy_clone_conditions(&mut self, self_ty: Ty<'tcx>) -> ty::Binder<'tcx, Vec<Ty<'tcx>>> {
-        match *self_ty.kind() {
+        match self_ty.kind() {
             ty::FnDef(..) | ty::FnPtr(..) | ty::Error(_) => ty::Binder::dummy(vec![]),
 
             ty::Uint(_)
@@ -2169,7 +2191,7 @@ impl<'tcx> SelectionContext<'_, 'tcx> {
     }
 
     fn coroutine_is_gen(&mut self, self_ty: Ty<'tcx>) -> bool {
-        matches!(*self_ty.kind(), ty::Coroutine(did, ..)
+        matches!(self_ty.kind(), ty::Coroutine(did, ..)
             if self.tcx().coroutine_is_gen(did))
     }
 
@@ -2189,7 +2211,7 @@ impl<'tcx> SelectionContext<'_, 'tcx> {
         &self,
         t: Ty<'tcx>,
     ) -> Result<ty::Binder<'tcx, AutoImplConstituents<'tcx>>, SelectionError<'tcx>> {
-        Ok(match *t.kind() {
+        Ok(match t.kind() {
             ty::Uint(_)
             | ty::Int(_)
             | ty::Bool
@@ -2433,8 +2455,13 @@ impl<'tcx> SelectionContext<'_, 'tcx> {
 
         let InferOk { obligations, .. } = self
             .infcx
-            .at(&cause, obligation.param_env)
-            .eq(DefineOpaqueTypes::No, placeholder_obligation_trait_ref, impl_trait_ref)
+            .eq_raw(
+                &cause,
+                obligation.param_env,
+                DefineOpaqueTypes::No,
+                placeholder_obligation_trait_ref,
+                impl_trait_ref,
+            )
             .map_err(|e| {
                 debug!("match_impl: failed eq_trait_refs due to `{}`", e.to_string(self.tcx()))
             })?;
@@ -2519,7 +2546,9 @@ impl<'tcx> SelectionContext<'_, 'tcx> {
                                         HigherRankedType,
                                         hr_source_principal,
                                     );
-                                self.infcx.at(&obligation.cause, obligation.param_env).eq_trace(
+                                self.infcx.eq_trace_raw(
+                                    &obligation.cause,
+                                    obligation.param_env,
                                     DefineOpaqueTypes::Yes,
                                     ToTrace::to_trace(
                                         &obligation.cause,
@@ -2556,18 +2585,18 @@ impl<'tcx> SelectionContext<'_, 'tcx> {
                                                     HigherRankedType,
                                                     hr_source_projection,
                                                 );
-                                            self.infcx
-                                                .at(&obligation.cause, obligation.param_env)
-                                                .eq_trace(
-                                                    DefineOpaqueTypes::Yes,
-                                                    ToTrace::to_trace(
-                                                        &obligation.cause,
-                                                        hr_target_projection,
-                                                        hr_source_projection,
-                                                    ),
-                                                    target_projection,
-                                                    source_projection,
-                                                )
+                                            self.infcx.eq_trace_raw(
+                                                &obligation.cause,
+                                                obligation.param_env,
+                                                DefineOpaqueTypes::Yes,
+                                                ToTrace::to_trace(
+                                                    &obligation.cause,
+                                                    hr_target_projection,
+                                                    hr_source_projection,
+                                                ),
+                                                target_projection,
+                                                source_projection,
+                                            )
                                         })
                                         .is_ok()
                                 })
@@ -2588,7 +2617,9 @@ impl<'tcx> SelectionContext<'_, 'tcx> {
                                         HigherRankedType,
                                         hr_source_projection,
                                     );
-                                self.infcx.at(&obligation.cause, obligation.param_env).eq_trace(
+                                self.infcx.eq_trace_raw(
+                                    &obligation.cause,
+                                    obligation.param_env,
                                     DefineOpaqueTypes::Yes,
                                     ToTrace::to_trace(
                                         &obligation.cause,
@@ -2649,8 +2680,13 @@ impl<'tcx> SelectionContext<'_, 'tcx> {
             poly_trait_ref,
         );
         self.infcx
-            .at(&obligation.cause, obligation.param_env)
-            .eq(DefineOpaqueTypes::No, predicate.trait_ref, trait_ref)
+            .eq_raw(
+                &obligation.cause,
+                obligation.param_env,
+                DefineOpaqueTypes::No,
+                predicate.trait_ref,
+                trait_ref,
+            )
             .map(|InferOk { obligations, .. }| obligations)
             .map_err(|_| ())
     }
@@ -2692,7 +2728,7 @@ impl<'tcx> SelectionContext<'_, 'tcx> {
         self_ty: Ty<'tcx>,
         fn_trait_def_id: DefId,
     ) -> ty::PolyTraitRef<'tcx> {
-        let ty::Closure(_, args) = *self_ty.kind() else {
+        let ty::Closure(_, args) = self_ty.kind() else {
             bug!("expected closure, found {self_ty}");
         };
         let closure_sig = args.as_closure().sig();

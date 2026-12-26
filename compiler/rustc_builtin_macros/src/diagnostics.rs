@@ -70,7 +70,7 @@ pub(crate) struct AssertMissingComma {
         "try adding a comma",
         code = ", ",
         applicability = "maybe-incorrect",
-        style = "short"
+        style = "label"
     )]
     pub(crate) comma: Span,
 }
@@ -159,7 +159,12 @@ pub(crate) struct AllocCannotThreadLocal {
     #[primary_span]
     pub(crate) span: Span,
     #[label("marked `#[thread_local]` here")]
-    #[suggestion("remove this attribute", code = "", applicability = "maybe-incorrect")]
+    #[suggestion(
+        "remove this attribute",
+        code = "",
+        applicability = "maybe-incorrect",
+        style = "label"
+    )]
     pub(crate) attr: Span,
 }
 
@@ -170,6 +175,12 @@ mod autodiff {
     #[derive(Diagnostic)]
     #[diag("autodiff requires at least a name and mode")]
     pub(crate) struct AutoDiffMissingConfig {
+        #[primary_span]
+        pub(crate) span: Span,
+    }
+    #[derive(Diagnostic)]
+    #[diag("expected an identifier for the generated function name")]
+    pub(crate) struct AutoDiffInvalidName {
         #[primary_span]
         pub(crate) span: Span,
     }
@@ -369,7 +380,12 @@ pub(crate) enum BadDeriveLitHelp {
 #[derive(Diagnostic)]
 #[diag("traits in `#[derive(...)]` don't accept arguments")]
 pub(crate) struct DerivePathArgsList {
-    #[suggestion("remove the arguments", code = "", applicability = "machine-applicable")]
+    #[suggestion(
+        "remove the arguments",
+        code = "",
+        applicability = "machine-applicable",
+        style = "verbose"
+    )]
     #[primary_span]
     pub(crate) span: Span,
 }
@@ -377,7 +393,12 @@ pub(crate) struct DerivePathArgsList {
 #[derive(Diagnostic)]
 #[diag("traits in `#[derive(...)]` don't accept values")]
 pub(crate) struct DerivePathArgsValue {
-    #[suggestion("remove the value", code = "", applicability = "machine-applicable")]
+    #[suggestion(
+        "remove the value",
+        code = "",
+        applicability = "machine-applicable",
+        style = "verbose"
+    )]
     #[primary_span]
     pub(crate) span: Span,
 }
@@ -689,6 +710,26 @@ pub(crate) enum InvalidFormatStringSuggestion {
         replacement: String,
     },
     #[suggestion(
+        "use `:?` to format with `Debug`",
+        code = ":?",
+        style = "verbose",
+        applicability = "machine-applicable"
+    )]
+    UseDebugFormat {
+        #[primary_span]
+        span: Span,
+    },
+    #[suggestion(
+        "remove the conversion, `Display` is used by default",
+        code = "",
+        style = "verbose",
+        applicability = "machine-applicable"
+    )]
+    RemovePythonConversion {
+        #[primary_span]
+        span: Span,
+    },
+    #[suggestion(
         "add a colon before the format specifier",
         code = ":?",
         applicability = "machine-applicable"
@@ -776,6 +817,8 @@ pub(crate) struct FormatUnusedArg {
     )]
     pub(crate) span: Span,
     pub(crate) named: bool,
+    #[context]
+    pub(crate) macro_call: Span,
 }
 
 // Allow the singular form to be a subdiagnostic of the multiple-unused
@@ -805,6 +848,8 @@ pub(crate) struct FormatUnusedArgs {
     pub(crate) fmt: Span,
     #[subdiagnostic]
     pub(crate) unused_labels: Vec<FormatUnusedArg>,
+    #[context]
+    pub(crate) macro_call: Span,
 }
 
 #[derive(Diagnostic)]
@@ -1056,6 +1101,8 @@ pub(crate) struct ExpectedItem<'a> {
     #[primary_span]
     pub span: Span,
     pub token: &'a str,
+    #[note("in this include macro")]
+    pub include: Span,
 }
 
 #[derive(Diagnostic)]

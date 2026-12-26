@@ -82,17 +82,22 @@
 //@ revisions: nvptx64
 //@[nvptx64] compile-flags: --target nvptx64-nvidia-cuda
 //@[nvptx64] needs-llvm-components: nvptx
-#![feature(no_core, rustc_attrs, lang_items)]
-#![feature(unsized_fn_params, transparent_unions)]
+#![feature(no_core, rustc_attrs, lang_items, f16, f128)]
+#![feature(unsized_fn_params, transparent_unions, cfg_target_has_reliable_f16b)]
 #![no_core]
-#![expect(unused, improper_ctypes_definitions, internal_features)]
-
-// FIXME: some targets are broken in various ways.
-// Hence there are `cfg` throughout this test to disable parts of it on those targets.
-// mips64: https://github.com/rust-lang/rust/issues/115404
+#![expect(unused, improper_ctypes_definitions, internal_features, unexpected_cfgs)]
 
 extern crate minicore;
 use minicore::*;
+
+#[cfg(target_arch = "x86")]
+use arch::x86::*;
+#[cfg(target_arch = "x86_64")]
+use arch::x86_64::*;
+#[cfg(target_arch = "powerpc")]
+use arch::powerpc::*;
+#[cfg(target_arch = "powerpc64")]
+use arch::powerpc64::*;
 
 /// To work cross-target this test must be no_core. This little prelude supplies what we need.
 ///
@@ -194,6 +199,8 @@ enum Either2<T, U> {
     Right(U, ()),
 }
 
+struct ReprRust<T>(T);
+
 #[repr(C)]
 struct ReprC<T>(T);
 #[repr(C)]
@@ -226,9 +233,12 @@ test_abi_compatible!(isize_int, isize, i32);
 #[cfg(target_pointer_width = "64")]
 test_abi_compatible!(isize_int, isize, i64);
 
-// Compatibility of 1-ZST.
+// Compatibility of trivial ABI 1-ZST.
 test_abi_compatible!(zst_unit, Zst, ());
-test_abi_compatible!(zst_array, Zst, [u8; 0]);
+test_abi_compatible!(zst_empty_array, Zst, [(); 0]);
+test_abi_compatible!(zst_array, Zst, [(); 4]);
+test_abi_compatible!(zst_rust_struct, Zst, ReprRust<ReprC<Zst>>);
+test_abi_compatible!(zst_tuple, Zst, (ReprC<Zst>,));
 test_abi_compatible!(nonzero_int, NonZero<i32>, i32);
 
 // `#[repr(C)]` enums should not change ABI based on individual variant inhabitedness.
@@ -248,7 +258,7 @@ struct TransparentWrapper1<T: ?Sized>(T);
 #[repr(transparent)]
 struct TransparentWrapper2<T: ?Sized>((), Zst, T);
 #[repr(transparent)]
-struct TransparentWrapper3<T>(T, [u8; 0], PhantomData<u64>);
+struct TransparentWrapper3<T>(T, [(); 0], PhantomData<u64>);
 #[repr(transparent)]
 union TransparentWrapperUnion<T> {
     nothing: (),
@@ -269,12 +279,23 @@ macro_rules! test_transparent {
 
 test_transparent!(simple, i32);
 test_transparent!(float, f32);
+test_transparent!(complex, num::Complex<f32>);
+test_transparent!(f16, f16);
+test_transparent!(f128, f128);
+#[cfg(target_has_reliable_f16b)]
+test_transparent!(f16b, num::f16b);
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+test_transparent!(float_x87, x87_f80);
+#[cfg(any(target_arch = "powerpc", target_arch = "powerpc64"))]
+test_transparent!(float_ppc, ppcf128);
+
 test_transparent!(reference, &'static i32);
 test_transparent!(zst, Zst);
+test_transparent!(c_zst, ReprC<Zst>);
 test_transparent!(unit, ());
 test_transparent!(enum_, Option<i32>);
 test_transparent!(enum_niched, Option<&'static i32>);
-#[cfg(not(any(target_arch = "mips64")))]
+
 mod structs_and_tuples {
     use super::*;
     test_transparent!(float_struct, ReprC<f32>);
@@ -295,6 +316,8 @@ mod arrays {
     use super::*;
     test_transparent!(empty_array, [u32; 0]);
     test_transparent!(empty_1zst_array, [u8; 0]);
+    test_transparent!(empty_trivial_array, [(); 0]);
+    test_transparent!(trivial_array, [(); 8]);
     test_transparent!(small_array, [i32; 2]); // chosen to fit into 64bit
     test_transparent!(large_array, [i32; 16]);
 }
@@ -353,3 +376,6 @@ test_nonnull!(nonnull_unsized, NonNull<dyn Any>);
 test_nonnull!(non_zero, NonZero<i32>);
 
 fn main() {}
+
+//@ reference: layout.pointer.intro
+//@ reference: layout.repr.transparent.layout-abi

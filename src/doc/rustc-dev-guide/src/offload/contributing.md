@@ -5,25 +5,28 @@ This project is experimental, so the documentation and code are likely incomplet
 Please ask on [Zulip](https://rust-lang.zulipchat.com/#narrow/channel/422870-t-compiler.2Fgpgpu-backend) (preferred) or the Rust Community Discord for help if you get stuck or if our documentation is unclear.
 
 We generally try to automate as much of the compilation process as possible for users.
-However, as a contributor it might sometimes be easier to directly rewrite and compile the LLVM-IR modules (.ll) to quickly iterate on changes, without needing to repeatedly recompile rustc.
-For people familiar with LLVM we therefore have the shell script below.
-Only when you are then happy with the IR changes you can work on updating rustc to generate the new, desired output.
+However, as a contributor,
+it might sometimes be easier to directly rewrite and compile the LLVM-IR modules (.ll) to quickly iterate on changes,
+without needing to repeatedly recompile rustc.
+For people familiar with LLVM, we therefore have the shell script below.
+Once you are then happy with the IR changes, you can work on updating rustc to generate the new,
+desired output.
 
 ```sh
 set -e
 # set -e to avoid continuing on errors, which would likely use stale artifacts
 # inputs:
-# lib.ll (host code) + host.out (device)
+# lib.ll (host code) + <package_name>.elf (device)
 
-# You only need to run the commands below once to generate lib.ll and host.out from your rust code.
+# You only need to run the commands below once to generate lib.ll and <package_name>.elf from your rust code.
 
-# RUSTFLAGS="--emit=llvm-bc,llvm-ir -Csave-temps -Zoffload=HostMetadata=/absolute/path/to/offload.manifest -Zunstable-options" cargo +offload build -r
+# RUSTFLAGS="--emit=llvm-bc,llvm-ir -Csave-temps -Zunstable-options" cargo +offload rustc -r -- -Zoffload=HostMetadata=/absolute/path/to/offload.manifest
 #
-# RUSTFLAGS="-Ctarget-cpu=gfx90a --emit=llvm-bc,llvm-ir -Zoffload=Device=/absolute/path/to/offload.manifest -Csave-temps -Zunstable-options" cargo +offload build -Zunstable-options -v --target amdgcn-amd-amdhsa -Zbuild-std=core -r
+# RUSTFLAGS="-Ctarget-cpu=gfx90a --emit=llvm-bc,llvm-ir -Csave-temps -Zunstable-options -Zoffload=Device" cargo +offload rustc -Zunstable-options -v --target amdgcn-amd-amdhsa -Zbuild-std=core -r -- -Zoffload=Device=/absolute/path/to/offload.manifest
 #
-# RUSTFLAGS="--emit=llvm-bc,llvm-ir -Csave-temps -Zoffload=Host=/absolute/path/to/project/target/amdgcn-amd-amdhsa/release/deps/host.out -Zunstable-options" cargo +offload build -r
+# RUSTFLAGS="--emit=llvm-bc,llvm-ir -Csave-temps -Zunstable-options -Clto=fat -Cembed-bitcode=yes" cargo +offload rustc -r -- -Zoffload=Host -Zoffload=DeviceImage=/absolute/path/to/project/target/amdgcn-amd-amdhsa/release/<package_name>.elf
 #
-# cp target/release/deps/<project_name>.ll lib.ll
+# cp <path to host>.ll lib.ll
 
 opt lib.ll -o lib.bc
 

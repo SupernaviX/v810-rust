@@ -24,9 +24,7 @@ use rustc_infer::infer::canonical::{Canonical, OriginalQueryValues, QueryRespons
 use rustc_infer::infer::{DefineOpaqueTypes, InferResult};
 use rustc_infer::traits::{TraitErrors, WellFormedLoc};
 use rustc_lint_defs::builtin::{SELF_CONSTRUCTOR_FROM_OUTER_ITEM, UNREACHABLE_CODE};
-use rustc_middle::ty::adjustment::{
-    Adjust, Adjustment, AutoBorrow, AutoBorrowMutability, DerefAdjustKind,
-};
+use rustc_middle::ty::adjustment::{Adjust, Adjustment, AutoBorrow, DerefAdjustKind};
 use rustc_middle::ty::{
     self, AdtKind, CanonicalUserType, GenericArgs, GenericParamDefKind, IsIdentity, SizedTraitKind,
     SplattedDef, Ty, TyCtxt, TypeFoldable, TypeVisitable, TypeVisitableExt, Unnormalized, UserArgs,
@@ -359,7 +357,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
             match a.kind {
                 Adjust::NeverToAny => {
                     if let ty::Infer(ty::TyVar(a_id)) = a.target.kind() {
-                        self.diverging_type_vars.borrow_mut().push(*a_id);
+                        self.diverging_type_vars.borrow_mut().push(a_id);
                         debug!("apply_adjustments: adding `{:?}` as diverging type var", a.target);
                     }
                 }
@@ -393,11 +391,8 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
 
         let autoborrow_mut = adj.iter().any(|adj| {
             matches!(
-                adj,
-                &Adjustment {
-                    kind: Adjust::Borrow(AutoBorrow::Ref(AutoBorrowMutability::Mut { .. })),
-                    ..
-                }
+                adj.kind,
+                Adjust::Borrow(autoborrow) if autoborrow.mutability().is_mut()
             )
         });
 
@@ -479,9 +474,11 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
     where
         T: TypeFoldable<TyCtxt<'tcx>>,
     {
-        self.register_infer_ok_obligations(
-            self.at(&self.cause(span, code), self.param_env).normalize(value),
-        )
+        self.register_infer_ok_obligations(self.infcx.normalize(
+            &self.cause(span, code),
+            self.param_env,
+            value,
+        ))
     }
 
     pub(crate) fn require_type_meets(
@@ -608,8 +605,8 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
 
     pub(super) fn user_args_for_adt(ty: LoweredTy<'tcx>) -> UserArgs<'tcx> {
         match (ty.raw.kind(), ty.normalized.kind()) {
-            (&ty::Adt(_, args), _) => UserArgs { args, user_self_ty: None },
-            (_, &ty::Adt(ref adt, args)) => UserArgs {
+            (ty::Adt(_, args), _) => UserArgs { args, user_self_ty: None },
+            (_, ty::Adt(ref adt, args)) => UserArgs {
                 args,
                 user_self_ty: Some(UserSelfTy { impl_def_id: adt.did(), self_ty: ty.raw }),
             },
@@ -685,6 +682,12 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         span: Span,
         code: traits::ObligationCauseCode<'tcx>,
     ) {
+        // Terms that are trivially well-formed (e.g. primitives, type parameters, or
+        // integer/float inference variables) are immediately accepted by both trait
+        // solvers anyway, so avoid allocating and queuing an obligation for them.
+        if term.is_trivially_wf(self.tcx) {
+            return;
+        }
         // WF obligations never themselves fail, so no real need to give a detailed cause:
         let cause = self.cause(span, code);
         self.register_predicate(traits::Obligation::new(
@@ -1506,7 +1509,9 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
             // This also occurs for an enum variant on a type alias.
             let impl_ty = self.normalize(span, tcx.type_of(impl_def_id).instantiate(tcx, args));
             let self_ty = self.normalize(span, Unnormalized::new_wip(self_ty));
-            match self.at(&self.misc(span), self.param_env).eq(
+            match self.eq_raw(
+                &self.misc(span),
+                self.param_env,
                 DefineOpaqueTypes::Yes,
                 impl_ty,
                 self_ty,

@@ -13,6 +13,7 @@ cfg_select! {
     any(
         target_os = "linux",
         target_os = "freebsd",
+        target_os = "dragonfly",
         target_os = "hurd",
         target_os = "macos",
         target_os = "netbsd",
@@ -60,7 +61,7 @@ impl Handler {
             return Handler::null();
         }
 
-        imp::make_handler(false)
+        imp::make_handler()
     }
 
     fn null() -> Handler {

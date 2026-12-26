@@ -42,18 +42,52 @@ impl VisitProvenance for CatchUnwindData<'_> {
 
 impl<'tcx> EvalContextExt<'tcx> for crate::MiriInterpCx<'tcx> {}
 pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
+    declare_shim! {
+        name: miri_start_unwind,
+        sig: extern "Rust" fn(*()) -> !,
+    }
+    declare_shim! {
+        name: _Unwind_RaiseException,
+        // Look up the return type via `panic_unwind::`, not via `unwind::`, as
+        // the latter it not always unique.
+        sig: extern "C" fn(*_) -> panic_unwind::imp::uw::_Unwind_Reason_Code,
+        // This is not formally part of POSIX, but it is very wide-spread on POSIX systems.
+        // It was originally specified as part of the Itanium C++ ABI:
+        // https://itanium-cxx-abi.github.io/cxx-abi/abi-eh.html#base-throw.
+        // On Linux it is
+        // documented as part of the LSB:
+        // https://refspecs.linuxfoundation.org/LSB_5.0.0/LSB-Core-generic/LSB-Core-generic/baselib--unwind-raiseexception.html
+        // Basically every other UNIX uses the exact same api though. Arm also references
+        // back to the Itanium C++ ABI for the definition of `_Unwind_RaiseException` for
+        // arm64:
+        // https://github.com/ARM-software/abi-aa/blob/main/cppabi64/cppabi64.rst#toc-entry-35
+        // For arm32 they did something custom, but similar enough that the same
+        // `_Unwind_RaiseException` impl in miri should work:
+        // https://github.com/ARM-software/abi-aa/blob/main/ehabi32/ehabi32.rst
+        // MinGW implements _Unwind_RaiseException on top of SEH exceptions.
+        available_on: |tcx| {
+            matches!(tcx.sess.target.os, Os::Linux | Os::FreeBsd | Os::Illumos | Os::Solaris | Os::Android | Os::MacOs) ||
+            (tcx.sess.target.os == Os::Windows && tcx.sess.target.env == Env::Gnu)
+        },
+        // This function looks and behaves exactly like miri_start_unwind.
+        call: |ecx, args, dest| ecx.miri_start_unwind(args, dest)
+    }
     /// Handles the special `miri_start_unwind` intrinsic, which is called
     /// by libpanic_unwind to delegate the actual unwinding process to Miri.
-    fn handle_miri_start_unwind(&mut self, payload: &OpTy<'tcx>) -> InterpResult<'tcx> {
-        let this = self.eval_context_mut();
+    fn miri_start_unwind(
+        &mut self,
+        [payload]: [&OpTy<'tcx>; 1],
+        _dest: &MPlaceTy<'tcx>,
+    ) -> InterpResult<'tcx, EmulateItemResult> {
+        let ecx = self.eval_context_mut();
 
-        trace!("miri_start_unwind: {:?}", this.frame().instance());
+        trace!("miri_start_unwind: {:?}", ecx.frame().instance());
 
-        let payload = this.read_immediate(payload)?;
-        let thread = this.active_thread_mut();
+        let payload = ecx.read_immediate(payload)?;
+        let thread = ecx.active_thread_mut();
         thread.unwind_payloads.push(payload);
 
-        interp_ok(())
+        interp_ok(EmulateItemResult::NeedsUnwind)
     }
 
     /// Handles the `catch_unwind` intrinsic.
@@ -65,7 +99,7 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         dest: &PlaceTy<'tcx>,
         ret: Option<mir::BasicBlock>,
     ) -> InterpResult<'tcx> {
-        let this = self.eval_context_mut();
+        let ecx = self.eval_context_mut();
 
         // Signature:
         //   fn catch_unwind(try_fn: unsafe fn(*mut Data), data: *mut Data, catch_fn: unsafe fn(*mut Data, *mut u8)) -> bool
@@ -79,16 +113,16 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         // a pointer to `Box<dyn Any + Send + 'static>`.
 
         // Get all the arguments.
-        let try_fn = this.read_pointer(try_fn)?;
-        let data = this.read_immediate(data)?;
-        let catch_fn = this.read_pointer(catch_fn)?;
-        let dest = this.force_allocation(dest)?; // needs to be valid across fn calls
+        let try_fn = ecx.read_pointer(try_fn)?;
+        let data = ecx.read_immediate(data)?;
+        let catch_fn = ecx.read_pointer(catch_fn)?;
+        let dest = ecx.force_allocation(dest)?; // needs to be valid across fn calls
 
         // Now we make a function call, and pass `data` as first and only argument.
-        let f_instance = this.get_ptr_fn(try_fn)?.as_instance()?;
+        let f_instance = ecx.get_ptr_fn(try_fn)?.as_instance()?;
         trace!("try_fn: {:?}", f_instance);
         #[allow(clippy::cloned_ref_to_slice_refs)] // the code is clearer as-is
-        this.call_function(
+        ecx.call_function(
             f_instance,
             ExternAbi::Rust,
             &[data.clone()],
@@ -98,13 +132,13 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         )?;
 
         // We ourselves will return `0`, eventually (will be overwritten if we catch a panic).
-        this.write_int(0, &dest)?;
+        ecx.write_int(0, &dest)?;
 
         // In unwind mode, we tag this frame with the extra data needed to catch unwinding.
         // This lets `handle_stack_pop` (below) know that we should stop unwinding
         // when we pop this frame.
-        if this.tcx.sess.panic_strategy() == PanicStrategy::Unwind {
-            this.frame_mut().extra.catch_unwind =
+        if ecx.tcx.sess.panic_strategy() == PanicStrategy::Unwind {
+            ecx.frame_mut().extra.catch_unwind =
                 Some(CatchUnwindData { catch_fn, data, dest, ret });
         }
 
@@ -116,7 +150,7 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         mut extra: FrameExtra<'tcx>,
         unwinding: bool,
     ) -> InterpResult<'tcx, ReturnAction> {
-        let this = self.eval_context_mut();
+        let ecx = self.eval_context_mut();
         trace!("handle_stack_pop_unwind(extra = {:?}, unwinding = {})", extra, unwinding);
 
         // We only care about `catch_panic` if we're unwinding - if we're doing a normal
@@ -126,20 +160,20 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
             // and we are unwinding, so we should catch that.
             trace!(
                 "unwinding: found catch_panic frame during unwinding: {:?}",
-                this.frame().instance()
+                ecx.frame().instance()
             );
 
             // We set the return value of `catch_unwind` to 1, since there was a panic.
-            this.write_scalar(Scalar::from_bool(true), &catch_unwind.dest)?;
+            ecx.write_scalar(Scalar::from_bool(true), &catch_unwind.dest)?;
 
             // The Thread's `panic_payload` holds what was passed to `miri_start_unwind`.
             // This is exactly the second argument we need to pass to `catch_fn`.
-            let payload = this.active_thread_mut().unwind_payloads.pop().unwrap();
+            let payload = ecx.active_thread_mut().unwind_payloads.pop().unwrap();
 
             // Push the `catch_fn` stackframe.
-            let f_instance = this.get_ptr_fn(catch_unwind.catch_fn)?.as_instance()?;
+            let f_instance = ecx.get_ptr_fn(catch_unwind.catch_fn)?.as_instance()?;
             trace!("catch_fn: {:?}", f_instance);
-            this.call_function(
+            ecx.call_function(
                 f_instance,
                 ExternAbi::Rust,
                 &[catch_unwind.data, payload],

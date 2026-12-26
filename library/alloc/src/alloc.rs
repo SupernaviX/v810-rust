@@ -117,10 +117,10 @@ unsafe impl core::alloc::StaticAllocator for Global {}
 ///   if you control the underlying allocator and know that it explicitly initialized this memory,
 ///   you cannot rely on it being initialized.
 ///
-/// Users of this function have to consider that in the future, allocators may be allowed to unwind.
+/// It is guaranteed that this function never unwinds. Note however that consumers of this API that
+/// handle errors with [`handle_alloc_error`] may still unwind in the future.
 ///
-/// This function is expected to be deprecated in favor of the `allocate` method
-/// of the [`Global`] type when it and the [`Allocator`] trait become stable.
+/// Calling [`Allocator::allocate`] on `Global` is preferred.
 ///
 /// # Safety
 ///
@@ -181,10 +181,10 @@ pub unsafe fn alloc(layout: Layout) -> *mut u8 {
 ///   So even if you know that the program previously initialized that memory, the allocator cannot
 ///   rely on it being initialized.
 ///
-/// Users of this function have to consider that in the future, allocators may be allowed to unwind.
-///
 /// This function is expected to be deprecated in favor of the `deallocate` method
 /// of the [`Global`] type when it and the [`Allocator`] trait become stable.
+///
+/// It is guaranteed that this function never unwinds.
 ///
 /// # Safety
 ///
@@ -235,10 +235,11 @@ unsafe fn dealloc_nonnull(ptr: NonNull<u8>, layout: Layout) {
 /// - If this shrinks the allocation, the contents of the removed part of the old allocation are
 ///   de-initialized by this function before invoking the underlying allocator.
 ///
-/// Users of this function have to consider that in the future, allocators may be allowed to unwind.
-///
 /// This function is expected to be deprecated in favor of the `grow` and `shrink` methods
 /// of the [`Global`] type when it and the [`Allocator`] trait become stable.
+///
+/// It is guaranteed that this function never unwinds. Note however that consumers of this API that
+/// handle errors with [`handle_alloc_error`] may still unwind in the future.
 ///
 /// # Safety
 ///
@@ -283,10 +284,11 @@ unsafe fn realloc_nonnull(ptr: NonNull<u8>, layout: Layout, new_size: usize) -> 
 /// - An allocation created by invoking this function has exactly the size and minimum alignment
 ///   defined by `layout`, even if the underlying allocator makes stronger promises.
 ///
-/// Users of this function have to consider that in the future, allocators may be allowed to unwind.
-///
 /// This function is expected to be deprecated in favor of the `allocate_zeroed` method
 /// of the [`Global`] type when it and the [`Allocator`] trait become stable.
+///
+/// It is guaranteed that this function never unwinds. Note however that consumers of this API that
+/// handle errors with [`handle_alloc_error`] may still unwind in the future.
 ///
 /// # Safety
 ///
@@ -695,9 +697,13 @@ pub mod __alloc_error_handler {
     // called via generated `__rust_alloc_error_handler` if there is no
     // `#[alloc_error_handler]`.
     #[rustc_std_internal_symbol]
-    pub unsafe fn __rdl_alloc_error_handler(size: usize, _align: usize) -> ! {
+    pub unsafe fn __rdl_alloc_error_handler(size: usize, align: usize) -> ! {
         core::panicking::panic_nounwind_fmt(
-            format_args!("memory allocation of {size} bytes failed"),
+            format_args!(
+                "memory allocation of {size} byte{size_s} (aligned to {align} byte{align_s}) failed",
+                size_s = if size == 1 { "" } else { "s" },
+                align_s = if align == 1 { "" } else { "s" },
+            ),
             /* force_no_backtrace */ false,
         )
     }

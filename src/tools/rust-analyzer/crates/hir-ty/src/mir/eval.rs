@@ -39,11 +39,13 @@ use crate::{
     consteval::{self, ConstEvalError, try_const_usize},
     db::{GeneralConstId, HirDatabase, InternedClosureId},
     infer::PointerCast,
-    layout::{Layout, LayoutError, RustcEnumVariantIdx},
+    layout::{Layout, LayoutError, RustcEnumVariantIdx, RustcFieldIdx},
     method_resolution::{is_dyn_method, lookup_impl_const},
     next_solver::{
         AliasTy, Allocation, AllocationData, Const, ConstKind, DbInterner, ErrorGuaranteed,
-        GenericArgs, Region, StoredTy, Ty, TyKind, TypingMode, UnevaluatedConst, ValTree,
+        FreeConstAliasId, GeneralConstIdWrapper, GenericArgs, InherentAssocConstId, Region,
+        StoredTy, TraitAssocConstId, Ty, TyKind, TypingMode, UnevaluatedConst,
+        UnevaluatedConstKind, ValTree,
         infer::{DbInternerInferExt, InferCtxt, traits::ObligationCause},
         obligation_ctxt::ObligationCtxt,
     },
@@ -710,10 +712,16 @@ impl<'a, 'db> Evaluator<'a, 'db> {
                 }
                 ProjectionElem::Field(f) => {
                     let layout = self.layout(prev_ty.ty)?;
-                    let variant_layout = match &layout.variants {
-                        Variants::Single { .. } | Variants::Empty => &layout,
+                    let field_idx = f.0 as usize;
+                    let field_offset = match &layout.variants {
+                        Variants::Empty => {
+                            return Err(MirEvalError::InternalError(
+                                "attempted field access on an uninhabited type".into(),
+                            ));
+                        }
+                        Variants::Single { .. } => layout.fields.offset(field_idx),
                         Variants::Multiple { variants, .. } => {
-                            &variants[match prev_ty.variant_id {
+                            let variant_idx = match prev_ty.variant_id {
                                 Some(hir_def::VariantId::EnumVariantId(it)) => {
                                     RustcEnumVariantIdx(it.index(self.db))
                                 }
@@ -722,11 +730,11 @@ impl<'a, 'db> Evaluator<'a, 'db> {
                                         "mismatched layout".into(),
                                     ));
                                 }
-                            }]
+                            };
+                            variants[variant_idx].field_offsets[RustcFieldIdx::new(field_idx)]
                         }
                     };
-                    let offset = variant_layout.fields.offset(f.0 as usize).bytes_usize();
-                    addr = addr.offset(offset);
+                    addr = addr.offset(field_offset.bytes_usize());
                     // Unsized field metadata is equal to the metadata of the struct
                     if self.size_align_of(ty.ty, locals)?.is_some() {
                         metadata = None;
@@ -1501,15 +1509,22 @@ impl<'a, 'db> Evaluator<'a, 'db> {
                 }
                 CastKind::IntToFloat => {
                     let current_ty = self.operand_ty(operand, locals)?;
-                    let is_signed = matches!(current_ty.kind(), TyKind::Int(_)).into();
-                    let value = pad16(self.eval_operand(operand, locals)?.get(self)?, is_signed);
-                    let value = i128::from_le_bytes(value);
+                    let is_signed = matches!(current_ty.kind(), TyKind::Int(_));
+                    let value =
+                        pad16(self.eval_operand(operand, locals)?.get(self)?, is_signed.into());
+                    let value = u128::from_le_bytes(value);
                     let TyKind::Float(target_ty) = target_ty.as_ref().kind() else {
                         not_supported!("invalid int to float cast");
                     };
                     match target_ty {
-                        rustc_type_ir::FloatTy::F32 => Owned((value as f32).to_le_bytes().to_vec()),
-                        rustc_type_ir::FloatTy::F64 => Owned((value as f64).to_le_bytes().to_vec()),
+                        rustc_type_ir::FloatTy::F32 => {
+                            let value = if is_signed { value as i128 as f32 } else { value as f32 };
+                            Owned(value.to_le_bytes().to_vec())
+                        }
+                        rustc_type_ir::FloatTy::F64 => {
+                            let value = if is_signed { value as i128 as f64 } else { value as f64 };
+                            Owned(value.to_le_bytes().to_vec())
+                        }
                         rustc_type_ir::FloatTy::F16 | rustc_type_ir::FloatTy::F128 => {
                             not_supported!("unstable floating point type f16 and f128");
                         }
@@ -1686,6 +1701,8 @@ impl<'a, 'db> Evaluator<'a, 'db> {
         })
     }
 
+    // NOTE: One would expect this to return `VariantLayout` instead, but that's complicated by us sometimes returning
+    // a dummy layout, which kind of needs to be a `Layout`.
     fn layout_of_variant(
         &mut self,
         it: VariantId,
@@ -1713,7 +1730,7 @@ impl<'a, 'db> Evaluator<'a, 'db> {
                 };
                 let mut discriminant = self.const_eval_discriminant(enum_variant_id)?;
                 let rustc_enum_variant_idx = RustcEnumVariantIdx(enum_variant_id.index(self.db));
-                let variant_layout = variants[rustc_enum_variant_idx].clone();
+                let variant_layout = Layout::for_variant(&layout, rustc_enum_variant_idx);
                 let have_tag = match tag_encoding {
                     TagEncoding::Direct => true,
                     TagEncoding::Niche { untagged_variant, niche_variants: _, niche_start } => {
@@ -1954,34 +1971,36 @@ impl<'a, 'db> Evaluator<'a, 'db> {
     ) -> Result<'db, Interval> {
         match konst.kind() {
             ConstKind::Value(value) => self.allocate_valtree_in_heap(value.ty, value.value),
-            ConstKind::Unevaluated(UnevaluatedConst { def: const_id, args: subst }) => {
-                let mut id = const_id.0;
-                let mut subst = subst;
-                if let GeneralConstId::ConstId(c) = id {
-                    let (c, s) = lookup_impl_const(&self.infcx, self.param_env.param_env, c, subst);
-                    id = GeneralConstId::ConstId(c);
-                    subst = s;
-                }
-                let allocation = match id {
-                    GeneralConstId::ConstId(const_id) => {
-                        self.db.const_eval(const_id, subst, Some(self.param_env)).map_err(|e| {
-                            let name = id.name(self.db);
+            ConstKind::Unevaluated(UnevaluatedConst { kind, args: subst, .. }) => {
+                let allocation = match kind {
+                    UnevaluatedConstKind::Projection { def_id: TraitAssocConstId(id) }
+                    | UnevaluatedConstKind::Inherent { def_id: InherentAssocConstId(id) }
+                    | UnevaluatedConstKind::Free { def_id: FreeConstAliasId(id) }
+                    | UnevaluatedConstKind::Anon {
+                        def_id: GeneralConstIdWrapper(GeneralConstId::ConstId(id)),
+                    } => {
+                        // TODO: this might no longer be necessary/work, as it seems to
+                        // pertain to `UnevaluatedConstKind::{Inherent,Projection}`
+                        let (id, subst) =
+                            lookup_impl_const(&self.infcx, self.param_env.param_env, id, subst);
+
+                        self.db.const_eval(id, subst, Some(self.param_env)).map_err(|e| {
+                            let name = GeneralConstId::ConstId(id).name(self.db);
                             MirEvalError::ConstEvalError(name, Box::new(e))
                         })?
                     }
-                    GeneralConstId::StaticId(static_id) => {
-                        self.db.const_eval_static(static_id).map_err(|e| {
-                            let name = id.name(self.db);
-                            MirEvalError::ConstEvalError(name, Box::new(e))
-                        })?
-                    }
-                    GeneralConstId::AnonConstId(anon_const_id) => self
-                        .db
-                        .anon_const_eval(anon_const_id, subst, Some(self.param_env))
-                        .map_err(|e| {
-                            let name = id.name(self.db);
-                            MirEvalError::ConstEvalError(name, Box::new(e))
-                        })?,
+                    UnevaluatedConstKind::Anon {
+                        def_id: GeneralConstIdWrapper(GeneralConstId::StaticId(id)),
+                    } => self.db.const_eval_static(id).map_err(|e| {
+                        let name = GeneralConstId::StaticId(id).name(self.db);
+                        MirEvalError::ConstEvalError(name, Box::new(e))
+                    })?,
+                    UnevaluatedConstKind::Anon {
+                        def_id: GeneralConstIdWrapper(GeneralConstId::AnonConstId(id)),
+                    } => self.db.anon_const_eval(id, subst, Some(self.param_env)).map_err(|e| {
+                        let name = GeneralConstId::AnonConstId(id).name(self.db);
+                        MirEvalError::ConstEvalError(name, Box::new(e))
+                    })?,
                 };
                 self.allocate_allocation_in_heap(locals, allocation)
             }
@@ -2352,8 +2371,7 @@ impl<'a, 'db> Evaluator<'a, 'db> {
                             let data = v.fields(this.db);
                             let field_types = this.db.field_types(v.into());
                             for (f, _) in data.fields().iter() {
-                                let offset =
-                                    l.fields.offset(u32::from(f.into_raw()) as usize).bytes_usize();
+                                let offset = l.field_offsets[RustcFieldIdx(f)].bytes_usize();
                                 let ty = field_types[f]
                                     .ty()
                                     .instantiate(this.interner(), subst)
@@ -2483,7 +2501,7 @@ impl<'a, 'db> Evaluator<'a, 'db> {
                         e,
                     ) {
                         for (i, (_, field)) in self.db.field_types(ev.into()).iter().enumerate() {
-                            let offset = layout.fields.offset(i).bytes_usize();
+                            let offset = layout.field_offsets[RustcFieldIdx::new(i)].bytes_usize();
                             let ty = field.ty().instantiate(self.interner(), args).skip_norm_wip();
                             self.patch_addresses(
                                 patch_map,
@@ -3159,7 +3177,7 @@ impl From<bool> for IsSigned {
 }
 
 pub fn pad16(it: &[u8], is_signed: IsSigned) -> [u8; 16] {
-    let is_negative = is_signed == IsSigned::Yes && it.last().unwrap_or(&0) > &127;
+    let is_negative = is_signed == IsSigned::Yes && it.last().is_some_and(|n| *n > 127);
     let mut res = [if is_negative { 255 } else { 0 }; 16];
     res[..it.len()].copy_from_slice(it);
     res
@@ -3218,6 +3236,32 @@ macro_rules! int_bit_shifts {
     };
 }
 
+macro_rules! wrapping_int_bit_shifts {
+    ( [ $op:ident ] $( $int_ty:ident )+ ) => {
+        fn $op(self, amount: Self) -> Option<Self> {
+            // Wrapping shifts only use the low bits of the shift count.
+            let amount = amount.as_u128()? as u32;
+            Some(match self {
+                $( Self::$int_ty(this) => Self::$int_ty(this.$op(amount)), )+
+            })
+        }
+    };
+}
+
+macro_rules! overflowing_int_op {
+    ( [ $op:ident ] $( $int_ty:ident )+ ) => {
+        fn $op(self, other: Self) -> (Self, bool) {
+            match (self, other) {
+                $( (Self::$int_ty(a), Self::$int_ty(b)) => {
+                    let (value, overflow) = a.$op(b);
+                    (Self::$int_ty(value), overflow)
+                }, )+
+                _ => panic!("incompatible integer types"),
+            }
+        }
+    };
+}
+
 macro_rules! unchecked_int_op {
     ( [ $name:ident, $op:tt ]  $( $int_ty:ident )+ ) => {
         fn $name(self, other: Self) -> Self {
@@ -3271,14 +3315,31 @@ impl IntValue {
         for_each_int_type! { m, [] }
     }
 
+    fn as_u128(self) -> Option<u128> {
+        macro_rules! m {
+            ( [] $( $int_ty:ident )+ ) => {
+                match self {
+                    $( Self::$int_ty(v) => v.try_into().ok() ),+
+                }
+            };
+        }
+        for_each_int_type! { m, [] }
+    }
+
     for_each_int_type!(checked_int_op, [checked_add]);
     for_each_int_type!(checked_int_op, [checked_sub]);
     for_each_int_type!(checked_int_op, [checked_div]);
     for_each_int_type!(checked_int_op, [checked_rem]);
     for_each_int_type!(checked_int_op, [checked_mul]);
 
+    for_each_int_type!(overflowing_int_op, [overflowing_add]);
+    for_each_int_type!(overflowing_int_op, [overflowing_sub]);
+    for_each_int_type!(overflowing_int_op, [overflowing_mul]);
+
     for_each_int_type!(int_bit_shifts, [checked_shl]);
     for_each_int_type!(int_bit_shifts, [checked_shr]);
+    for_each_int_type!(wrapping_int_bit_shifts, [wrapping_shl]);
+    for_each_int_type!(wrapping_int_bit_shifts, [wrapping_shr]);
 }
 
 impl std::ops::BitAnd for IntValue {

@@ -2,8 +2,9 @@ use std::mem::take;
 use std::ops::{Deref, DerefMut};
 
 use ast::token::IdentKind;
+use rustc_ast::parser::{AssocOp, ExprPrecedence};
 use rustc_ast::token::{self, Lit, LitKind, Token, TokenKind};
-use rustc_ast::util::parser::{AssocOp, ExprPrecedence};
+use rustc_ast::visit::{Visitor, walk_ty};
 use rustc_ast::{
     self as ast, AngleBracketedArg, AngleBracketedArgs, AnonConst, AttrVec, BinOpKind, BindingMode,
     Block, BlockCheckMode, Expr, ExprKind, GenericArg, GenericArgs, Generics, Item, ItemKind,
@@ -16,7 +17,9 @@ use rustc_errors::{
     pluralize,
 };
 use rustc_span::symbol::used_keywords;
-use rustc_span::{BytePos, DUMMY_SP, Ident, Span, SpanSnippetError, Spanned, Symbol, kw, sym};
+use rustc_span::{
+    BytePos, DUMMY_SP, Ident, ParentlessSpan, Span, SpanSnippetError, Spanned, Symbol, kw, sym,
+};
 use thin_vec::{ThinVec, thin_vec};
 use tracing::{debug, trace};
 
@@ -29,8 +32,8 @@ use crate::diagnostics::{
     AddParen, AmbiguousPlus, AsyncMoveBlockIn2015, AsyncUseBlockIn2015, AwaitSuggestion,
     BadQPathStage2, BadTypePlus, BadTypePlusSub, ColonAsSemi, ComparisonOperatorsCannotBeChained,
     ComparisonOperatorsCannotBeChainedSugg, DocCommentDoesNotDocumentAnything, DoubleColonInBound,
-    ExpectedIdentifier, ExpectedSemi, ExpectedSemiSugg, ExprParenthesesNeeded, FoundPathInGenerics,
-    GenericParamsWithoutAngleBrackets, GenericParamsWithoutAngleBracketsSugg,
+    ElseIfTypo, ExpectedIdentifier, ExpectedSemi, ExpectedSemiSugg, ExprParenthesesNeeded,
+    FoundPathInGenerics, GenericParamsWithoutAngleBrackets, GenericParamsWithoutAngleBracketsSugg,
     HelpIdentifierStartsWithNumber, HelpUseLatestEdition, InInTypo, IncorrectAwait,
     IncorrectSemicolon, IncorrectUseOfAwait, IncorrectUseOfUse, MisspelledKw,
     PatternMethodParamWithoutBody, QuestionMarkInType, QuestionMarkInTypeSugg, SelfParamNotFirst,
@@ -149,6 +152,18 @@ fn find_similar_kw(lookup: Ident, candidates: &[Symbol]) -> Option<MisspelledKw>
         is_incorrect_case,
         span: lookup.span,
     })
+}
+
+/// `elseif`, `elsif` and `elif` are how other languages write `else if`.
+fn is_else_if_typo(ident: Ident) -> bool {
+    matches!(ident.name, sym::elif | sym::elseif | sym::elsif)
+}
+
+fn suggest_else_if(err: &mut Diag<'_>, ident: Ident) {
+    err.primary_message("misspelled `else if`");
+    err.span(ident.span);
+    err.subdiagnostic(ElseIfTypo { span: ident.span });
+    err.seal_suggestions();
 }
 
 /// SnapshotParser is used to create a snapshot of the parser
@@ -510,7 +525,7 @@ impl<'a> Parser<'a> {
         if let Some(ident) = self.prev_token.non_raw_ident()
             && let "def" | "fun" | "func" | "function" = ident.name.as_str()
         {
-            err.span_suggestion_short(
+            err.span_suggestion_label(
                 self.prev_token.span,
                 format!("write `fn` instead of `{}` to declare a function", ident.name),
                 "fn",
@@ -560,7 +575,7 @@ impl<'a> Parser<'a> {
         if self.prev_token.is_ident_named(sym::public)
             && (self.token.can_begin_item() || self.token == TokenKind::OpenParen)
         {
-            err.span_suggestion_short(
+            err.span_suggestion_label(
                 self.prev_token.span,
                 "write `pub` instead of `public` to make the item public",
                 "pub",
@@ -684,7 +699,9 @@ impl<'a> Parser<'a> {
         // and the current token is an identifier, it's probably a misspelled keyword. This handles
         // code like `async Move {}`, misspelled `if` in match guard, misspelled `else` in
         // `if`-`else` and misspelled `where` in a where clause.
-        if !expected_keywords.is_empty()
+        if expected_keywords.contains(&kw::Else) && is_else_if_typo(curr_ident) {
+            suggest_else_if(err, curr_ident);
+        } else if !expected_keywords.is_empty()
             && !curr_ident.is_used_keyword()
             && let Some(misspelled_kw) = find_similar_kw(curr_ident, &expected_keywords)
         {
@@ -695,6 +712,10 @@ impl<'a> Parser<'a> {
         } else if let Some((prev_ident, _)) = self.prev_token.ident()
             && !prev_ident.is_used_keyword()
         {
+            if is_else_if_typo(prev_ident) {
+                suggest_else_if(err, prev_ident);
+                return;
+            }
             // We generate a list of all keywords at runtime rather than at compile time
             // so that it gets generated only when the diagnostic needs it.
             // Also, it is unlikely that this list is generated multiple times because the
@@ -1435,6 +1456,18 @@ impl<'a> Parser<'a> {
                             // All we know is that this is `foo < bar >` and *nothing* else. Try to
                             // be helpful, but don't attempt to recover.
                             err.help_turbofish = true;
+                        } else if op.node == BinOpKind::Lt
+                            && matches!(l1.kind, ExprKind::Path(..))
+                            && !self.token.can_begin_expr()
+                        {
+                            // `foo < 1 >` with no operand after the `>` can't be a comparison.
+                            //
+                            // The `op.node == BinOpKind::Lt` check is required here, not redundant.
+                            // The enclosing `if` is `op == Lt && outer_op == Lt || outer_op == Gt`,
+                            // and `&&` binds tighter than `||`, so this branch is also reached when
+                            // `outer_op` is `>` regardless of `op`. Without the check, `a > 1 >` and
+                            // `a >= 1 >` would also get the turbofish help, which only fits `<`.
+                            err.help_turbofish = true;
                         }
 
                         // If it looks like a genuine attempt to chain operators (as opposed to a
@@ -2008,11 +2041,12 @@ impl<'a> Parser<'a> {
     ) -> Option<Ident> {
         // If we find a pattern followed by an identifier, it could be an (incorrect)
         // C-style parameter declaration.
-        if self.check_ident()
+        if let Some((ident, kind)) = self.token.ident()
+            && (ident.name == kw::SelfLower || !token::ident_of_kind_is_reserved(ident, kind))
             && self.look_ahead(1, |t| *t == token::Comma || *t == token::CloseParen)
         {
             // `fn foo(String s) {}`
-            let ident = self.parse_ident_common(true).unwrap();
+            self.bump(); // ident
             let span = pat.span.with_hi(ident.span.hi());
 
             err.span_suggestion_verbose(
@@ -2110,18 +2144,61 @@ impl<'a> Parser<'a> {
                     }
                 };
 
+            // Only associated functions can take `self` or name `Self`.
+            let in_assoc_fn = matches!(fn_parse_mode.context, FnContext::Trait | FnContext::Impl);
+
+            // `fn foo(Box<self>)`: a type path that is just `self` is a misspelled `Self`.
+            // Parse the generic args on a snapshot to find them, so that `self::Foo` and `self`
+            // in expressions are left alone.
+            let mut self_ty_spans = vec![];
+            if in_assoc_fn && self.token == token::Lt {
+                struct SelfTyFinder(Vec<Span>);
+
+                impl<'ast> Visitor<'ast> for SelfTyFinder {
+                    fn visit_ty(&mut self, ty: &'ast Ty) {
+                        if let TyKind::Path(None, path) = &ty.kind
+                            && let [segment] = &path.segments[..]
+                            && segment.ident.name == kw::SelfLower
+                        {
+                            self.0.push(segment.ident.span);
+                        }
+                        walk_ty(self, ty);
+                    }
+                }
+
+                let mut snapshot = self.create_snapshot_for_diagnostic();
+                snapshot.bump(); // `<`
+                // Forbid recovery, which could emit errors of its own.
+                match snapshot
+                    .with_recovery(super::Recovery::Forbidden, |p| p.parse_angle_args(None))
+                {
+                    Ok(args) => {
+                        let mut finder = SelfTyFinder(vec![]);
+                        for arg in &args {
+                            match arg {
+                                AngleBracketedArg::Arg(arg) => finder.visit_generic_arg(arg),
+                                AngleBracketedArg::Constraint(constraint) => {
+                                    finder.visit_assoc_item_constraint(constraint)
+                                }
+                            }
+                        }
+                        self_ty_spans = finder.0;
+                    }
+                    Err(err) => err.cancel(),
+                }
+            }
+            let with_self_ty_fixes = |span: Span, sugg: &str| {
+                [(span, sugg.to_string())]
+                    .into_iter()
+                    .chain(self_ty_spans.iter().map(|&span| (span, "Self".to_string())))
+                    .collect()
+            };
+
             // `fn foo(a, b) {}`, `fn foo(a<x>, b<y>) {}` or `fn foo(usize, usize) {}`
-            if first_param
-                // Only when the fn is a method, we emit this suggestion.
-                && matches!(
-                    fn_parse_mode.context,
-                    FnContext::Trait | FnContext::Impl
-                )
-            {
-                err.span_suggestion_verbose(
-                    self_span,
+            if first_param && in_assoc_fn {
+                err.multipart_suggestion(
                     "if this is a `self` type, give it a parameter name",
-                    self_sugg,
+                    with_self_ty_fixes(self_span, self_sugg),
                     Applicability::MaybeIncorrect,
                 );
             }
@@ -2135,10 +2212,9 @@ impl<'a> Parser<'a> {
                     Applicability::HasPlaceholders,
                 );
             }
-            err.span_suggestion_verbose(
-                type_span,
+            err.multipart_suggestion(
                 "if this is a type, explicitly ignore the parameter name",
-                type_sugg,
+                with_self_ty_fixes(type_span, type_sugg),
                 Applicability::MachineApplicable,
             );
             maybe_emit_anon_params_note(self, err);
@@ -2240,9 +2316,11 @@ impl<'a> Parser<'a> {
             ),
         };
         let mut err = self.dcx().struct_span_err(span, msg);
-        let sp = self.psess.source_map().start_point(self.token.span);
-        if let Some(sp) = self.psess.complete_stmt_exprs_before_bin_op_lookalike.borrow().get(&sp) {
-            err.subdiagnostic(ExprParenthesesNeeded::surrounding(*sp));
+        let sp = ParentlessSpan::new(self.psess.source_map().start_point(self.token.span));
+        if let Some((sp, op)) =
+            self.psess.complete_stmt_exprs_before_bin_op_lookalike.borrow().get(&sp)
+        {
+            err.subdiagnostic(ExprParenthesesNeeded::surrounding(*sp, op.article(), op.name()));
         }
         err.span_label(span, "expected expression");
         err
@@ -2524,7 +2602,9 @@ impl<'a> Parser<'a> {
         &mut self,
         mut snapshot: SnapshotParser<'a>,
     ) -> Option<Box<ast::Expr>> {
-        match (|| snapshot.parse_expr_res(Restrictions::CONST_EXPR))() {
+        match snapshot.with_recovery(super::Recovery::Forbidden, |snapshot| {
+            snapshot.parse_expr_res(Restrictions::CONST_EXPR)
+        }) {
             // Since we don't know the exact reason why we failed to parse the type or the
             // expression, employ a simple heuristic to weed out some pathological cases.
             Ok(expr) if let token::Comma | token::Gt = snapshot.token.kind => {

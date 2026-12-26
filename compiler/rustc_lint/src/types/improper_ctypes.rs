@@ -49,7 +49,7 @@ declare_lint! {
     /// to resolve it.
     IMPROPER_CTYPES,
     Warn,
-    "proper use of libc types in foreign modules"
+    "proper use of libc types in foreign modules",
 }
 
 declare_lint! {
@@ -76,7 +76,7 @@ declare_lint! {
     /// on how to resolve it.
     IMPROPER_CTYPES_DEFINITIONS,
     Warn,
-    "proper use of libc types in foreign item definitions"
+    "proper use of libc types in foreign item definitions",
 }
 
 declare_lint! {
@@ -131,7 +131,7 @@ declare_lint! {
     /// Thus, a warning is produced for the above struct.
     USES_POWER_ALIGNMENT,
     Warn,
-    "Structs do not follow the power alignment rule under repr(C)"
+    "Structs do not follow the power alignment rule under repr(C)",
 }
 
 /// Remembers types we already checked and found FFI-safe, so we don't check the
@@ -574,7 +574,7 @@ impl<'a, 'tcx> ImproperCTypesVisitor<'a, 'tcx> {
                     // (mid-retcon-commit-chain comment:)
                     // this is the original fallback behavior, which is wrong
                     if let ty::Adt(def, args) = ty.kind() {
-                        self.visit_struct_or_union(state, ty, *def, *args)
+                        self.visit_struct_or_union(state, ty, def, args)
                     } else if cfg!(debug_assertions) {
                         bug!("ImproperCTypes: this retcon commit was badly written")
                     } else {
@@ -793,7 +793,11 @@ impl<'a, 'tcx> ImproperCTypesVisitor<'a, 'tcx> {
             return FfiSafe;
         }
 
-        match *ty.kind() {
+        if ty.has_non_region_error() {
+            return FfiSafe;
+        }
+
+        match ty.kind() {
             ty::Adt(def, args) => {
                 if let Some(inner_ty) = ty.boxed_ty() {
                     return self.visit_indirection(state, ty, inner_ty, IndirectionKind::Box);
@@ -976,6 +980,8 @@ impl<'a, 'tcx> ImproperCTypesVisitor<'a, 'tcx> {
                 help: None,
             },
 
+            ty::Error(_) => FfiSafe,
+
             ty::Param(..)
             | ty::Alias(
                 _,
@@ -986,7 +992,6 @@ impl<'a, 'tcx> ImproperCTypesVisitor<'a, 'tcx> {
             )
             | ty::Infer(..)
             | ty::Bound(..)
-            | ty::Error(_)
             | ty::Placeholder(..)
             | ty::FnDef(..) => bug!("unexpected type in foreign function: {:?}", ty),
 
@@ -1031,6 +1036,7 @@ impl<'a, 'tcx> ImproperCTypesVisitor<'a, 'tcx> {
         if let Some(res) = self.visit_for_opaque_ty(ty.skip_norm_wip()) {
             return res;
         }
+
         let ty = maybe_normalize_erasing_regions(self.cx, ty);
         if let Some(res) = self.visit_for_opaque_ty(ty) {
             return res;

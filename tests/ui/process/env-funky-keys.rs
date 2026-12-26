@@ -3,7 +3,7 @@
 
 //@ ignore-android segfaults
 //@ ignore-windows
-//@ ignore-wasm32 no execve
+//@ ignore-wasm no execve
 //@ ignore-sgx no execve
 //@ ignore-vxworks no execve
 //@ ignore-fuchsia no 'execve'
@@ -24,6 +24,9 @@ fn main() {
     if env::args_os().count() == 2 {
         for (key, value) in env::vars_os() {
             if key == "DYLD_ROOT_PATH" {
+                continue;
+            }
+            if key == "LD_ORIGIN_PATH" {
                 continue;
             }
             panic!("found env value {:?} {:?}", key, value);

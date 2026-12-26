@@ -20,7 +20,7 @@
 //~^ ERROR malformed
 #[optimize(size(x, y, z))]
 //~^ ERROR malformed
-//~| ERROR multiple `optimize` attributes
+//~| ERROR duplicate `optimize` attributes
 #[coverage(off = 5)]
 //~^ ERROR malformed
 #[coverage(off(x, y, z))]
@@ -70,3 +70,7 @@ trait T {
 enum E {
 
 }
+
+//@ reference: attributes.codegen.inline.syntax
+//@ reference: attributes.codegen.instruction_set.syntax
+//@ reference: attributes.codegen.optimize.syntax

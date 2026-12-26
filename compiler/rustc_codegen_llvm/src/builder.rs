@@ -7,7 +7,7 @@ pub(crate) mod autodiff;
 pub(crate) mod gpu_offload;
 
 use libc::{c_char, c_uint};
-use rustc_abi::{self as abi, Align, CanonAbi, Float, Size, WrappingRange};
+use rustc_abi::{self as abi, Align, CanonAbi, Float, Signedness, Size, WrappingRange};
 use rustc_attr_ir::UnrollAttr;
 use rustc_codegen_ssa::MemFlags;
 use rustc_codegen_ssa::common::{IntPredicate, RealPredicate, SynchronizationScope};
@@ -31,14 +31,14 @@ use smallvec::SmallVec;
 use tracing::{debug, instrument};
 
 use crate::abi::FnAbiLlvmExt;
-use crate::attributes;
-use crate::common::Funclet;
+use crate::common::{Funclet, PhiBuilder};
 use crate::context::{CodegenCx, FullCx, GenericCx, SCx};
 use crate::llvm::{
-    self, AtomicOrdering, AtomicRmwBinOp, BasicBlock, FromGeneric, GEPNoWrapFlags, Metadata, TRUE,
-    ToLlvmBool, Type, TypeKind, Value,
+    self, AtomicOrdering, AtomicRmwBinOp, BasicBlock, FromGeneric, FunctionSignature,
+    GEPNoWrapFlags, Metadata, TRUE, ToLlvmBool, Type, TypeKind, Value,
 };
 use crate::type_of::LayoutLlvmExt;
+use crate::{attributes, common, llvm_util};
 
 #[must_use]
 pub(crate) struct GenericBuilder<'a, 'll, CX: Borrow<SCx<'ll>>> {
@@ -60,14 +60,14 @@ impl<'a, 'll, CX: Borrow<SCx<'ll>>> Drop for GenericBuilder<'a, 'll, CX> {
 impl<'a, 'll> SBuilder<'a, 'll> {
     pub(crate) fn call(
         &mut self,
-        llty: Type<'ll>,
+        llty: FunctionSignature<'ll>,
         llfn: Value<'ll>,
         args: &[Value<'ll>],
         funclet: Option<&Funclet<'ll>>,
     ) -> Value<'ll> {
         debug!("call {:?} with args ({:?})", llfn, args);
 
-        let args = self.check_call("call", llty, llfn, args);
+        let args = self.check_call(llty, llfn, args);
         let funclet_bundle = funclet.map(|funclet| funclet.bundle());
         let mut bundles: SmallVec<[_; 2]> = SmallVec::new();
         if let Some(funclet_bundle) = funclet_bundle {
@@ -146,7 +146,7 @@ impl<'a, 'll, CX: Borrow<SCx<'ll>>> GenericBuilder<'a, 'll, CX> {
     // to manually do that. FIXME(offload): improve the genericCx and add more llvm wrappers to
     // handle this.
     pub(crate) fn direct_alloca(&mut self, size: Size, align: Align, name: &str) -> Value<'ll> {
-        let ty = self.cx.type_array(self.cx.type_i8(), size.bytes());
+        let ty = self.cx.type_byte_array(size);
         let val = unsafe {
             let alloca = llvm::LLVMBuildAlloca(self.llbuilder(), ty, UNNAMED);
             llvm::LLVMSetAlignment(alloca, align.bytes() as c_uint);
@@ -170,7 +170,7 @@ impl<'a, 'll, CX: Borrow<SCx<'ll>>> GenericBuilder<'a, 'll, CX> {
             // LLVM prefers `i8` as the canonical form for a single-byte GEP.
             self.cx.type_i8()
         } else {
-            self.cx.type_array(self.cx.type_i8(), stride.bytes())
+            self.cx.type_byte_array(stride)
         };
         let indices = &[index];
         unsafe {
@@ -214,6 +214,7 @@ impl<'ll, CX: Borrow<SCx<'ll>>> BackendTypes for GenericBuilder<'_, 'll, CX> {
     type Function = <GenericCx<'ll, CX> as BackendTypes>::Function;
     type BasicBlock = <GenericCx<'ll, CX> as BackendTypes>::BasicBlock;
     type Funclet = <GenericCx<'ll, CX> as BackendTypes>::Funclet;
+    type PhiBuilder = <GenericCx<'ll, CX> as BackendTypes>::PhiBuilder;
 
     type Value = <GenericCx<'ll, CX> as BackendTypes>::Value;
     type Type = <GenericCx<'ll, CX> as BackendTypes>::Type;
@@ -396,6 +397,17 @@ impl<'a, 'll, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'll, 'tcx> {
         }
     }
 
+    fn br_with_phi<const N: usize>(
+        &mut self,
+        dest: &'ll BasicBlock,
+        phi_builders: [(&mut PhiBuilder<'ll>, Value<'ll>); N],
+    ) {
+        for (builder, value) in phi_builders {
+            builder.add_input(self.llbb(), value);
+        }
+        self.br(dest);
+    }
+
     fn cond_br(
         &mut self,
         cond: Value<'ll>,
@@ -442,9 +454,9 @@ impl<'a, 'll, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'll, 'tcx> {
         let cold_weight = llvm::LLVMValueAsMetadata(self.cx.const_u32(1));
         let hot_weight = llvm::LLVMValueAsMetadata(self.cx.const_u32(2000));
         let weight =
-            |is_cold: bool| -> &Metadata { if is_cold { cold_weight } else { hot_weight } };
+            |is_cold: bool| -> Metadata<'ll> { if is_cold { cold_weight } else { hot_weight } };
 
-        let mut md: SmallVec<[&Metadata; 16]> = SmallVec::with_capacity(cases.len() + 2);
+        let mut md: SmallVec<[Metadata<'ll>; 16]> = SmallVec::with_capacity(cases.len() + 2);
         md.push(id);
         md.push(weight(else_is_cold));
 
@@ -461,7 +473,7 @@ impl<'a, 'll, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'll, 'tcx> {
 
     fn invoke(
         &mut self,
-        llty: Type<'ll>,
+        llty: FunctionSignature<'ll>,
         fn_attrs: Option<&CodegenFnAttrs>,
         fn_abi: Option<&FnAbi<'tcx, Ty<'tcx>>>,
         llfn: Value<'ll>,
@@ -483,7 +495,7 @@ impl<'a, 'll, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'll, 'tcx> {
             }
         };
         debug!("invoke {:?} with args ({:?})", llfn, args);
-        let args = self.check_call("invoke", llty, llfn, &args);
+        let args = self.check_call(llty, llfn, &args);
         let funclet_bundle = funclet.map(|funclet| funclet.bundle());
         let mut bundles: SmallVec<[_; 2]> = SmallVec::new();
         if let Some(funclet_bundle) = funclet_bundle {
@@ -627,10 +639,10 @@ impl<'a, 'll, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'll, 'tcx> {
         lhs: Self::Value,
         rhs: Self::Value,
     ) -> (Self::Value, Self::Value) {
-        let (size, signed) = ty.int_size_and_signed(self.tcx);
+        let (size, signedness) = ty.int_size_and_signedness(self.tcx);
         let width = size.bits();
 
-        if !signed {
+        if signedness.is_unsigned() {
             match oop {
                 OverflowOp::Sub => {
                     // Emit sub and icmp instead of llvm.usub.with.overflow. LLVM considers these
@@ -656,8 +668,11 @@ impl<'a, 'll, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'll, 'tcx> {
             OverflowOp::Sub => "sub",
             OverflowOp::Mul => "mul",
         };
-
-        let name = format!("llvm.{}{oop_str}.with.overflow", if signed { 's' } else { 'u' });
+        let signedness_str = match signedness {
+            Signedness::Signed => 's',
+            Signedness::Unsigned => 'u',
+        };
+        let name = format!("llvm.{signedness_str}{oop_str}.with.overflow");
 
         let res = self.call_intrinsic(name, &[self.type_ix(width)], &[lhs, rhs]);
         (self.extract_value(res, 0), self.extract_value(res, 1))
@@ -769,7 +784,7 @@ impl<'a, 'll, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'll, 'tcx> {
             }
 
             match scalar.primitive() {
-                abi::Primitive::Int(..) => {
+                abi::Primitive::Bool | abi::Primitive::Int(..) => {
                     if !scalar.is_always_valid(bx) {
                         bx.range_metadata(load, scalar.valid_range(bx));
                     }
@@ -856,6 +871,41 @@ impl<'a, 'll, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'll, 'tcx> {
             self.write_operand_repeatedly_unoptimized(cg_elem, count, dest);
         } else {
             self.write_operand_repeatedly_optimized(cg_elem, count, dest);
+        }
+    }
+
+    fn assume_nonnull(&mut self, val: Self::Value) {
+        if self.cx.sess().opts.optimize != OptLevel::No {
+            // In LLVM 23 and later we use an assume operand bundle
+            // <https://llvm.org/docs/LangRef.html#assume-operand-bundles>. In earlier versions we
+            // use a vanilla `assume` call because operand bundles aren't handled as well by LLVM
+            // optimization passes.
+            if llvm_util::get_version() < (23, 0, 0) {
+                let null = self.const_null(self.type_ptr());
+                let is_nonnull = self.icmp(IntPredicate::IntNE, val, null);
+                self.assume(is_nonnull);
+            } else {
+                // An assume with an operand bundle must have the following form:
+                //
+                //   call void @llvm.assume(i1 true) [<bundle>]
+                //
+                let (ty, f) = self.cx.get_intrinsic("llvm.assume".into(), &[]);
+                let args = [self.const_bool(true)];
+                let bundle = llvm::OperandBundleBox::new("nonnull", &[val]);
+                let bundles = [bundle.as_ref()];
+                unsafe {
+                    llvm::LLVMBuildCallWithOperandBundles(
+                        self.llbuilder(),
+                        ty,
+                        f,
+                        args.as_ptr(),
+                        args.len() as c_uint,
+                        bundles.as_ptr(),
+                        bundles.len() as c_uint,
+                        c"".as_ptr(),
+                    );
+                }
+            }
         }
     }
 
@@ -957,6 +1007,10 @@ impl<'a, 'll, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'll, 'tcx> {
             // LLVM requires the alignment of atomic stores to be at least the size of the type.
             llvm::LLVMSetAlignment(store, size.bytes() as c_uint);
         }
+    }
+
+    fn ptr_mask(&mut self, ptr: Self::Value, mask: Self::Value) -> Self::Value {
+        self.call_intrinsic("llvm.ptrmask", &[self.val_ty(ptr), self.type_isize()], &[ptr, mask])
     }
 
     fn gep(&mut self, stride: Size, ptr: Value<'ll>, index: Value<'ll>) -> Value<'ll> {
@@ -1089,13 +1143,18 @@ impl<'a, 'll, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'll, 'tcx> {
         unsafe { llvm::LLVMBuildBitCast(self.llbuilder(), val, dest_ty, UNNAMED) }
     }
 
-    fn intcast(&mut self, val: Value<'ll>, dest_ty: Type<'ll>, is_signed: bool) -> Value<'ll> {
+    fn intcast(
+        &mut self,
+        val: Value<'ll>,
+        dest_ty: Type<'ll>,
+        signedness: Signedness,
+    ) -> Value<'ll> {
         unsafe {
             llvm::LLVMBuildIntCast2(
                 self.llbuilder(),
                 val,
                 dest_ty,
-                is_signed.to_llvm_bool(),
+                signedness.is_signed().to_llvm_bool(),
                 UNNAMED,
             )
         }
@@ -1123,7 +1182,10 @@ impl<'a, 'll, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'll, 'tcx> {
         rhs: Self::Value,
     ) -> Self::Value {
         let size = ty.primitive_size(self.tcx);
-        let name = if ty.is_signed() { "llvm.scmp" } else { "llvm.ucmp" };
+        let name = match ty.signedness() {
+            Signedness::Signed => "llvm.scmp",
+            Signedness::Unsigned => "llvm.ucmp",
+        };
 
         self.call_intrinsic(name, &[self.type_i8(), self.type_ix(size.bits())], &[lhs, rhs])
     }
@@ -1140,7 +1202,7 @@ impl<'a, 'll, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'll, 'tcx> {
         tt: Option<FncTree>,
     ) {
         assert!(!flags.contains(MemFlags::NONTEMPORAL), "non-temporal memcpy not supported");
-        let size = self.intcast(size, self.type_isize(), false);
+        let size = self.intcast(size, self.type_isize(), Signedness::Unsigned);
         let is_volatile = flags.contains(MemFlags::VOLATILE);
         let memcpy = unsafe {
             llvm::LLVMRustBuildMemCpy(
@@ -1174,7 +1236,7 @@ impl<'a, 'll, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'll, 'tcx> {
         flags: MemFlags,
     ) {
         assert!(!flags.contains(MemFlags::NONTEMPORAL), "non-temporal memmove not supported");
-        let size = self.intcast(size, self.type_isize(), false);
+        let size = self.intcast(size, self.type_isize(), Signedness::Unsigned);
         let is_volatile = flags.contains(MemFlags::VOLATILE);
         unsafe {
             llvm::LLVMRustBuildMemMove(
@@ -1222,10 +1284,6 @@ impl<'a, 'll, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'll, 'tcx> {
         else_val: Value<'ll>,
     ) -> Value<'ll> {
         unsafe { llvm::LLVMBuildSelect(self.llbuilder(), cond, then_val, else_val, UNNAMED) }
-    }
-
-    fn va_arg(&mut self, list: Value<'ll>, ty: Type<'ll>) -> Value<'ll> {
-        unsafe { llvm::LLVMBuildVAArg(self.llbuilder(), list, ty, UNNAMED) }
     }
 
     fn extract_element(&mut self, vec: Value<'ll>, idx: Value<'ll>) -> Value<'ll> {
@@ -1433,7 +1491,7 @@ impl<'a, 'll, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'll, 'tcx> {
 
     fn call(
         &mut self,
-        llty: Type<'ll>,
+        llty: FunctionSignature<'ll>,
         caller_attrs: Option<&CodegenFnAttrs>,
         fn_abi: Option<&FnAbi<'tcx, Ty<'tcx>>>,
         llfn: Value<'ll>,
@@ -1453,7 +1511,7 @@ impl<'a, 'll, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'll, 'tcx> {
             }
         };
         debug!("call {:?} with args ({:?})", llfn, args);
-        let args = self.check_call("call", llty, llfn, &args);
+        let args = self.check_call(llty, llfn, &args);
         let funclet_bundle = funclet.map(|funclet| funclet.bundle());
         let mut bundles: SmallVec<[_; 2]> = SmallVec::new();
         if let Some(funclet_bundle) = funclet_bundle {
@@ -1495,7 +1553,7 @@ impl<'a, 'll, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'll, 'tcx> {
 
     fn tail_call(
         &mut self,
-        llty: Self::Type,
+        llty: Self::FunctionSignature,
         caller_attrs: Option<&CodegenFnAttrs>,
         fn_abi: &FnAbi<'tcx, Ty<'tcx>>,
         llfn: Self::Value,
@@ -1531,6 +1589,23 @@ impl<'a, 'll, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'll, 'tcx> {
         // Cleanup is always the cold path.
         let cold_inline = llvm::AttributeKind::Cold.create_attr(self.llcx);
         attributes::apply_to_callsite(llret, llvm::AttributePlace::Function, &[cold_inline]);
+    }
+
+    fn new_phi(&mut self) -> PhiBuilder<'ll> {
+        PhiBuilder::default()
+    }
+
+    fn phi_output(&mut self, phi: PhiBuilder<'ll>) -> Value<'ll> {
+        let (values, blocks) = phi.build();
+        self.phi(values, blocks)
+    }
+}
+
+impl<'ll> Builder<'_, 'll, '_> {
+    /// Freeze the value, replacing `undef` with an arbitrary but fixed value.
+    /// See <https://llvm.org/docs/LangRef.html#i-freeze>.
+    pub(crate) fn freeze(&mut self, value: Value<'ll>) -> Value<'ll> {
+        unsafe { llvm::LLVMBuildFreeze(self.llbuilder(), value, UNNAMED) }
     }
 }
 
@@ -1571,30 +1646,27 @@ impl<'a, 'll, 'tcx> Builder<'a, 'll, 'tcx> {
         let filename_ptr = cx.static_addr_of_impl(filename_val, Align::ONE, None);
 
         // SourceLocation UBSan struct: { const char *filename, uint32_t line, uint32_t column }
-        let source_location = cx.const_struct(
-            &[
-                filename_ptr,
-                cx.const_u32(loc.line as u32),
-                // UBSan columns are 1-based
-                cx.const_u32(loc.col.0 as u32 + 1),
-            ],
-            false, // packed = false
-        );
+        let source_location = cx.const_struct(&[
+            filename_ptr,
+            cx.const_u32(loc.line as u32),
+            // UBSan columns are 1-based
+            cx.const_u32(loc.col.0 as u32 + 1),
+        ]);
 
         let ty_name = format!("{}\0", expected_ty);
         let ty_name_val = cx.const_bytes(ty_name.as_bytes());
 
         // TypeDescriptor UBSan struct: { uint16_t TypeKind, uint16_t TypeInfo, const char *TypeName }
         let type_descriptor =
-            cx.const_struct(&[cx.const_i16(0xffffu16 as i16), cx.const_i16(0), ty_name_val], false);
+            cx.const_struct(&[cx.const_i16(0xffffu16 as i16), cx.const_i16(0), ty_name_val]);
 
         let type_descriptor_ptr =
             cx.static_addr_of_impl(type_descriptor, Align::from_bytes(2).unwrap(), None);
 
         // CFICheckFailData UBSan struct: { uint8_t CheckKind, SourceLocation Loc, TypeDescriptor *Type }
-        let cfi_check_fail_data = cx
-            .const_struct(&[cx.const_u8(check_kind), source_location, type_descriptor_ptr], false);
-        let align = tcx.data_layout.aggregate_align;
+        let cfi_check_fail_data =
+            cx.const_struct(&[cx.const_u8(check_kind), source_location, type_descriptor_ptr]);
+        let align = Align::ONE;
 
         // Returns the final opaque pointer to the struct to be passed to __ubsan_handle_cfi_check_fail
         cx.static_addr_of_mut(cfi_check_fail_data, align, Some("__ubsan_cfi_check_fail_data"))
@@ -1638,7 +1710,7 @@ impl<'a, 'll, 'tcx> Builder<'a, 'll, 'tcx> {
         self.br(header_bb);
 
         let mut header_bx = Self::build(self.cx, header_bb);
-        let i = header_bx.phi(self.val_ty(zero), &[zero], &[self.llbb()]);
+        let i = header_bx.phi(&[zero], &[self.llbb()]);
 
         let keep_going = header_bx.icmp(IntPredicate::IntULT, i, count);
         header_bx.cond_br(keep_going, body_bb, next_bb);
@@ -1672,7 +1744,7 @@ impl<'a, 'll, 'tcx> Builder<'a, 'll, 'tcx> {
         self.br(header_bb);
 
         let mut header_bx = Self::build(self.cx, header_bb);
-        let current = header_bx.phi(self.val_ty(start), &[start], &[self.llbb()]);
+        let current = header_bx.phi(&[start], &[self.llbb()]);
 
         let keep_going = header_bx.icmp(IntPredicate::IntNE, current, end);
         header_bx.cond_br(keep_going, body_bb, next_bb);
@@ -1765,16 +1837,30 @@ impl<'a, 'll, 'tcx> Builder<'a, 'll, 'tcx> {
     pub(crate) fn vector_reduce_xor(&mut self, src: Value<'ll>) -> Value<'ll> {
         self.call_intrinsic("llvm.vector.reduce.xor", &[self.val_ty(src)], &[src])
     }
-    pub(crate) fn vector_reduce_min(&mut self, src: Value<'ll>, is_signed: bool) -> Value<'ll> {
+    pub(crate) fn vector_reduce_min(
+        &mut self,
+        src: Value<'ll>,
+        signedness: Signedness,
+    ) -> Value<'ll> {
         self.call_intrinsic(
-            if is_signed { "llvm.vector.reduce.smin" } else { "llvm.vector.reduce.umin" },
+            match signedness {
+                Signedness::Signed => "llvm.vector.reduce.smin",
+                Signedness::Unsigned => "llvm.vector.reduce.umin",
+            },
             &[self.val_ty(src)],
             &[src],
         )
     }
-    pub(crate) fn vector_reduce_max(&mut self, src: Value<'ll>, is_signed: bool) -> Value<'ll> {
+    pub(crate) fn vector_reduce_max(
+        &mut self,
+        src: Value<'ll>,
+        signedness: Signedness,
+    ) -> Value<'ll> {
         self.call_intrinsic(
-            if is_signed { "llvm.vector.reduce.smax" } else { "llvm.vector.reduce.umax" },
+            match signedness {
+                Signedness::Signed => "llvm.vector.reduce.smax",
+                Signedness::Unsigned => "llvm.vector.reduce.umax",
+            },
             &[self.val_ty(src)],
             &[src],
         )
@@ -1799,16 +1885,10 @@ impl<'a, 'll, CX: Borrow<SCx<'ll>>> GenericBuilder<'a, 'll, CX> {
 
     pub(crate) fn check_call<'b>(
         &mut self,
-        typ: &str,
-        fn_ty: Type<'ll>,
+        fn_ty: FunctionSignature<'ll>,
         llfn: Value<'ll>,
         args: &'b [Value<'ll>],
     ) -> Cow<'b, [Value<'ll>]> {
-        assert!(
-            self.cx.type_kind(fn_ty) == TypeKind::Function,
-            "builder::{typ} not passed a function, but {fn_ty:?}"
-        );
-
         let param_tys = self.cx.func_params_types(fn_ty);
 
         let all_args_match = iter::zip(&param_tys, args.iter().map(|&v| self.cx.val_ty(v)))
@@ -1836,10 +1916,6 @@ impl<'a, 'll, CX: Borrow<SCx<'ll>>> GenericBuilder<'a, 'll, CX> {
             .collect();
 
         Cow::Owned(casted_args)
-    }
-
-    pub(crate) fn va_arg(&mut self, list: Value<'ll>, ty: Type<'ll>) -> Value<'ll> {
-        unsafe { llvm::LLVMBuildVAArg(self.llbuilder(), list, ty, UNNAMED) }
     }
 }
 
@@ -1872,13 +1948,9 @@ impl<'a, 'll, 'tcx> Builder<'a, 'll, 'tcx> {
     }
 }
 impl<'a, 'll, CX: Borrow<SCx<'ll>>> GenericBuilder<'a, 'll, CX> {
-    pub(crate) fn phi(
-        &mut self,
-        ty: Type<'ll>,
-        vals: &[Value<'ll>],
-        bbs: &[&'ll BasicBlock],
-    ) -> Value<'ll> {
+    pub(crate) fn phi(&mut self, vals: &[Value<'ll>], bbs: &[&'ll BasicBlock]) -> Value<'ll> {
         assert_eq!(vals.len(), bbs.len());
+        let ty = common::val_ty(vals[0]);
         let phi = unsafe { llvm::LLVMBuildPhi(self.llbuilder(), ty, UNNAMED) };
         unsafe {
             llvm::LLVMAddIncoming(phi, vals.as_ptr(), bbs.as_ptr(), vals.len() as c_uint);
@@ -1910,7 +1982,7 @@ impl<'a, 'll, 'tcx> Builder<'a, 'll, 'tcx> {
 
     pub(crate) fn callbr(
         &mut self,
-        llty: Type<'ll>,
+        llty: FunctionSignature<'ll>,
         fn_attrs: Option<&CodegenFnAttrs>,
         fn_abi: Option<&FnAbi<'tcx, Ty<'tcx>>>,
         llfn: Value<'ll>,
@@ -1922,7 +1994,7 @@ impl<'a, 'll, 'tcx> Builder<'a, 'll, 'tcx> {
     ) -> Value<'ll> {
         debug!("invoke {:?} with args ({:?})", llfn, args);
 
-        let args = self.check_call("callbr", llty, llfn, args);
+        let args = self.check_call(llty, llfn, args);
         let funclet_bundle = funclet.map(|funclet| funclet.bundle());
         let mut bundles: SmallVec<[_; 2]> = SmallVec::new();
         if let Some(funclet_bundle) = funclet_bundle {

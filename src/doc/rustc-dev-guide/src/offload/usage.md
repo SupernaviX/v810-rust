@@ -3,32 +3,26 @@
 This feature is work-in-progress, and not ready for usage.
 The instructions here are for contributors, or people interested in following the latest progress.
 We currently work on launching the following Rust kernel on the GPU.
-To follow along, copy it to a `src/lib.rs` file.
+To follow along, copy it to a `src/main.rs` file.
 
 ```rust
-#![allow(internal_features)]
 #![feature(gpu_offload)]
-#![cfg_attr(target_os = "linux", feature(core_intrinsics))]
 #![cfg_attr(target_arch = "amdgpu", feature(stdarch_amdgpu, abi_gpu_kernel))]
 #![cfg_attr(target_arch = "nvptx64", feature(stdarch_nvptx, abi_gpu_kernel))]
-#![no_std]
-
-#[cfg(target_os = "linux")]
-extern crate libc;
+#![cfg_attr(not(target_os = "linux"), no_std)]
 
 use core::offload::offload_kernel;
 
+#[cfg(not(target_os = "linux"))]
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
     loop {}
 }
 
 #[cfg(target_arch = "amdgpu")]
-use core::arch::amdgpu::{workgroup_id_x as block_idx_x, workitem_id_x as thread_idx_x};
+use core::arch::amdgpu::workgroup_id_x as block_idx_x;
 #[cfg(target_arch = "nvptx64")]
-use core::arch::nvptx::{
-    _block_dim_x as block_dim_x, _block_idx_x as block_idx_x, _thread_idx_x as thread_idx_x,
-};
+use core::arch::nvptx::_block_idx_x as block_idx_x;
 
 // Kernels can be generic, like any other Rust function.
 // The concrete instantiations required by the host code are collected in a
@@ -37,7 +31,8 @@ use core::arch::nvptx::{
 fn kernel<T: Copy>(x: *mut [T; 256], value: T) {
     unsafe {
         let n = (*x).len();
-        let i = (thread_idx_x() + block_idx_x() * block_dim_x()) as usize;
+        // For simplicity we assume that this kernel will run with one block/workgroup per item
+        let i = block_idx_x() as usize;
         if i < n {
             (*x)[i] = value;
         }
@@ -45,7 +40,6 @@ fn kernel<T: Copy>(x: *mut [T; 256], value: T) {
 }
 
 #[cfg(target_os = "linux")]
-#[unsafe(no_mangle)]
 fn main() {
     let mut x = [0.0f64; 256];
     core::offload::offload! {
@@ -56,16 +50,11 @@ fn main() {
     for i in 0..x.len() {
         assert_eq!(x[i], 2.5);
     }
-    unsafe { libc::printf(c"all checks passed".as_ptr()); }
+    println!("all checks passed!");
 }
 ```
 
 ## Compile instructions
-It is important to use a clang compiler build on the same LLVM as rustc.
-Just calling clang without the full path will likely use your system clang,
-which probably will be incompatible.
-So either substitute clang/lld invocations below with absolute path, or set your `PATH` accordingly.
-
 The compilation runs three passes:
 1. `HostMetadata`: compile the host code, writing a manifest that lists the kernel
    instantiations (including generic ones) required by the host code.
@@ -75,32 +64,33 @@ The compilation runs three passes:
 
 <div class="warning">
 
-Replace the `target-cpu` (gfx90a) with the right code for your GPU.
-These are often referred to as "LLVM target names"[^list].
+The commands below target an AMD GPU.
+For your GPU, change:
+- `-Ctarget-cpu=gfx90a` to your GPU's target CPU (e.g. `sm_86` on NVIDIA)[^list]
+- on NVIDIA, `amdgcn-amd-amdhsa` to `nvptx64-nvidia-cuda` (in `--target`) and `.elf` to `.ptx` (in the `-Zoffload=DeviceImage` path)
 
 </div>
 
 First we generate the manifest from the host code:
 ```
-RUSTFLAGS="--emit=llvm-bc,llvm-ir -Csave-temps -Zoffload=HostMetadata=/absolute/path/to/offload.manifest -Zunstable-options" cargo +offload build -r
+RUSTFLAGS="-Zunstable-options" cargo +offload rustc -r -- -Zoffload=HostMetadata=/absolute/path/to/offload.manifest
 ```
 This pass only writes the manifest.
 
 Now we generate the device (GPU) code, passing the manifest:
 ```
-RUSTFLAGS="-Ctarget-cpu=gfx90a --emit=llvm-bc,llvm-ir -Zoffload=Device=/absolute/path/to/offload.manifest -Csave-temps -Zunstable-options" cargo +offload build -Zunstable-options -r -v --target amdgcn-amd-amdhsa -Zbuild-std=core
+RUSTFLAGS="-Ctarget-cpu=gfx90a -Zunstable-options -Zoffload=Device" cargo +offload rustc -r -v --target amdgcn-amd-amdhsa -Zbuild-std=core -- -Zoffload=Device=/absolute/path/to/offload.manifest
 ```
 
 Next we generate the host (CPU) code.
 ```
-DEVICE_BC=$(find $PWD/target/amdgcn-amd-amdhsa/release/build -name '<crate_name>.bc')
-RUSTFLAGS="-C lto=fat -C embed-bitcode=yes --emit=llvm-bc,llvm-ir -Csave-temps -Zoffload=Host=$DEVICE_BC -Zunstable-options" cargo +offload build -r
+RUSTFLAGS="-C lto=fat -C embed-bitcode=yes -Zunstable-options" cargo +offload rustc -r -- -Zoffload=Host -Zoffload=DeviceImage=$PWD/target/amdgcn-amd-amdhsa/release/<crate_name>.elf
 ```
 
 In the final step, you can now run your binary
 
 ```
-./target/x86_64-unknown-linux-gnu/release/binary-name
+./target/release/binary-name
 all checks passed!
 ```
 

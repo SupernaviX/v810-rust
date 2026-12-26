@@ -24,7 +24,7 @@ fn main() -> ExitCode {
         };
     }
     if args.version {
-        return match writeln!(anstream::stdout(), "{}", rustc_tools_util::get_version_info!()) {
+        return match anstream::stdout().write_all(concat!("clippy ", env!("PKG_VERSION_STR")).as_bytes()) {
             Ok(()) => ExitCode::SUCCESS,
             Err(_) => ExitCode::FAILURE,
         };
@@ -50,8 +50,9 @@ fn main() -> ExitCode {
         cfg_select! {
             // Unlike unix platforms, Windows uses the full 32-bits for exit codes.
             windows => {
-                use std::os::windows::process::ExitCodeExt;
-                ExitCode::from_raw(code as u32)
+                #[expect(clippy::useless_attribute, clippy::items_after_statements)]
+                use std::os::windows::process::ExitCodeExt as _;
+                ExitCode::from_raw(code.cast_unsigned())
             },
             _ =>
             {

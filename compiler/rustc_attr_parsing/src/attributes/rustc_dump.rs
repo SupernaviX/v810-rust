@@ -331,14 +331,40 @@ impl SingleAttributeParser for RustcShowSpans {
                 sym::expr => RustcShowSpansKind::Expr,
                 sym::ty => RustcShowSpansKind::Ty,
                 sym::path => RustcShowSpansKind::Path,
+                sym::generic_args => RustcShowSpansKind::GenericArgs,
                 _ => {
-                    cx.adcx()
-                        .expected_specific_argument(ident.span, &[sym::expr, sym::ty, sym::path]);
+                    cx.adcx().expected_specific_argument(
+                        ident.span,
+                        &[sym::expr, sym::ty, sym::path, sym::generic_args],
+                    );
                     continue;
                 }
             };
             result.push(kind);
         }
         Some(AttributeKind::RustcShowSpans(result))
+    }
+}
+
+pub(crate) struct RustcDumpTargetParser;
+
+impl SingleAttributeParser for RustcDumpTargetParser {
+    const PATH: &[Symbol] = &[sym::rustc_dump_target];
+    const ALLOWED_TARGETS: AllowedTargets<'_> = AllowedTargets::ManuallyChecked;
+    const TEMPLATE: AttributeTemplate = template!(Word);
+    const STABILITY: AttributeStability =
+        unstable!(rustc_attrs, "the `rustc_dump_target` attribute is used for rustc unit tests");
+
+    fn convert(cx: &mut AcceptContext<'_, '_>, args: &ArgParser) -> Option<AttributeKind> {
+        cx.expect_no_args(args);
+        cx.ignore_target_checks();
+
+        let span = cx.attr_span.to(cx.target_span);
+
+        Some(AttributeKind::RustcDumpTarget {
+            span,
+            attr_target: cx.target,
+            ast_target: format!("{:?}", cx.ast_target),
+        })
     }
 }

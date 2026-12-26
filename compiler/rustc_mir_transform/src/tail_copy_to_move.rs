@@ -64,7 +64,7 @@ impl<'tcx> crate::MirPass<'tcx> for TailCopyToMove {
         // backward through assignments records the locals accessed later on
         // this path.
         for (bb, data) in body.basic_blocks.iter_enumerated() {
-            if matches!(data.terminator().kind, TerminatorKind::Return) {
+            if matches!(data.terminator.kind, TerminatorKind::Return) {
                 let mut used_after = DenseBitSet::new_empty(body.local_decls.len());
                 used_after.insert(RETURN_PLACE);
                 stack.push(TailState { block: bb, used_after });
@@ -85,7 +85,7 @@ impl<'tcx> crate::MirPass<'tcx> for TailCopyToMove {
             // control-flow or effect boundaries.
             let mut first = None;
             for pred in predecessors[state.block].iter().copied() {
-                let terminator = body.basic_blocks[pred].terminator();
+                let terminator = &body.basic_blocks[pred].terminator;
                 if let TerminatorKind::Goto { target, .. } = terminator.kind {
                     debug_assert_eq!(target, state.block);
                     if first.is_none() {
@@ -189,7 +189,7 @@ fn scan_block<'tcx>(
 /// Records all locals used in a place, including `Index` projections in
 /// `used_after`.
 fn record_place_locals<'tcx>(place: Place<'tcx>, used_after: &mut DenseBitSet<Local>) {
-    for local in place.as_ref().accessed_locals() {
+    for local in place.accessed_locals() {
         used_after.insert(local);
     }
 }

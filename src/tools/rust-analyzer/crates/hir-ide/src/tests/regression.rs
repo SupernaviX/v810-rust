@@ -3209,3 +3209,32 @@ fn main() {
     "#,
     );
 }
+
+#[test]
+fn regression_23703() {
+    check_no_mismatches(
+        r#"
+//- minicore: async_fn, future
+fn f() {
+    let _ = async |ref x: isize| {};
+    let _ = async |ref mut x: isize| {};
+    let _ = async |x @ (a, b): (i32, i32)| {};
+    let _ = async |(a, b): (i32, i32)| {};
+    let _ = async |mut x: isize, ref y: isize| {};
+}
+    "#,
+    );
+}
+
+#[test]
+fn assoc_type_default_referencing_parent_lifetime_and_const_param() {
+    check_no_mismatches(
+        r#"
+trait Trait<'a, const N: usize> {
+    type Assoc<T = &'a (), const M: usize = N>;
+}
+
+fn f<T: Trait<'static, 1, Assoc = ()>>() {}
+    "#,
+    );
+}

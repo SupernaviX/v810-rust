@@ -1,7 +1,72 @@
 use expect_test::expect;
 use test_utils::skip_slow_tests;
 
-use crate::support::Project;
+use crate::{support::Project, testdir::TestDir};
+
+#[test]
+fn ssr_preserves_crlf() {
+    if skip_slow_tests() {
+        return;
+    }
+
+    let dir = TestDir::new();
+    std::fs::create_dir(dir.path().join("src")).unwrap();
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname = \"foo\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    let source = dir.path().join("src/lib.rs");
+    std::fs::write(&source, "fn foo() {}\r\nfn bar() { foo(); }\r\n").unwrap();
+
+    let output = toolchain::command(
+        env!("CARGO_BIN_EXE_rust-analyzer"),
+        dir.path(),
+        &rustc_hash::FxHashMap::default(),
+    )
+    .args(["ssr", "foo() ==>> 1"])
+    .output()
+    .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(std::fs::read(&source).unwrap(), b"fn foo() {}\r\nfn bar() { 1; }\r\n");
+}
+
+#[test]
+fn scip_enclosing_range_is_only_on_definitions() {
+    if skip_slow_tests() {
+        return;
+    }
+
+    let dir = TestDir::new();
+    let root = dir.path();
+    std::fs::write(
+        root.join("rust-project.json"),
+        r#"{"crates":[{"display_name":"test","root_module":"lib.rs","edition":"2021","deps":[]}]}"#,
+    )
+    .unwrap();
+    std::fs::write(root.join("lib.rs"), "fn callee() {}\nfn caller() { callee(); }\n").unwrap();
+
+    let output = toolchain::command(env!("CARGO_BIN_EXE_rust-analyzer"), root, &Default::default())
+        .args(["scip", "."])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+
+    let bytes = std::fs::read(root.join("index.scip")).unwrap();
+    let index = scip::types::file_descriptor()
+        .message_by_package_relative_name("Index")
+        .unwrap()
+        .parse_from_bytes(&bytes)
+        .unwrap();
+    let occurrences = &index.downcast_ref::<scip::types::Index>().unwrap().documents[0].occurrences;
+    let enclosing_range = |range| {
+        let occurrence = occurrences.iter().find(|occurrence| occurrence.range == range).unwrap();
+        occurrence.enclosing_range.as_slice()
+    };
+    assert_eq!(enclosing_range([0, 3, 9]), [0, 0, 14]);
+    let reference_enclosing_range = enclosing_range([1, 14, 20]);
+    assert!(reference_enclosing_range.is_empty(), "{reference_enclosing_range:?}");
+}
 
 // If you choose to change the test fixture here, please inform the ferrocene/needy maintainers by
 // opening an issue at https://github.com/ferrocene/needy as the tool relies on specific token
